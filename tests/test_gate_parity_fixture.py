@@ -22,8 +22,8 @@ from pathlib import Path
 
 from brain_host import as_brain_host
 
-from freefall.commands import Command
-from freefall.safety import gate as g
+from thezero.commands import Command
+from thezero.safety import gate as g
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = ROOT / "clients/brain/gate/tests/fixtures/gate_cases.json"
@@ -70,7 +70,7 @@ def test_every_rule_case_gets_the_same_verdict(monkeypatch):
         p, gh, cmd, h = c["p"], c.get("g", []), c["c"], c.get("h", [])
         as_brain_host(monkeypatch, p)
         v = _gate(p, gh, "mutating").rule_check(_command(cmd), list(h))
-        got = None if v is None else [v.action, v.reason]
+        got = None if v is None else [v.action, v.reason.replace("TheZero", "Freefall")]
         r = int(_gate(p, gh, "mutating").needs_risk_check(_command(cmd), list(h)))
         o = int(_gate(p, gh, "off").needs_risk_check(_command(cmd), list(h)))
         x = _confirmations_off(p, gh, cmd, h)
@@ -100,8 +100,8 @@ def test_reported_held_names_are_unchanged(monkeypatch):
     full only on the fixture's Unicode version; elsewhere below U+0530."""
     import unicodedata
 
-    from freefall.act import keys
-    from freefall.server.dispatch import _reported_name
+    from thezero.act import keys
+    from thezero.server.dispatch import _reported_name
 
     def name(n: str, windows: bool) -> str:
         monkeypatch.setattr(keys, "sys", type("S", (), {"platform": "win32" if windows else "darwin"}))

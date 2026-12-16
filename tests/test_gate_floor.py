@@ -21,11 +21,11 @@ decider returning the same low scores. No real model is called.
 import asyncio
 import json
 
-from freefall.commands import parse_line
-from freefall.decide.fake import FakeDecider
-from freefall.elements import parse_table
-from freefall.providers.fake import FakeProvider
-from freefall.safety.gate import SafetyGate
+from thezero.commands import parse_line
+from thezero.decide.fake import FakeDecider
+from thezero.elements import parse_table
+from thezero.providers.fake import FakeProvider
+from thezero.safety.gate import SafetyGate
 
 from test_brain import make
 from brain_host import as_brain_host
@@ -70,9 +70,9 @@ async def replay(monkeypatch, elements, script, task, risk, platform="macos"):
     """Run `task` with the fake planner writing `script`; every risk question
     scores `risk`. Returns (lines the client ran, confirm requests), refusing
     every confirmation."""
-    monkeypatch.setenv("FREEFALL_FAKE_ANSWERS", f'{{"risk": {score(risk)}, "step_done": 1.0}}')
+    monkeypatch.setenv("THEZERO_FAKE_ANSWERS", f'{{"risk": {score(risk)}, "step_done": 1.0}}')
     planner = FakeProvider(script=[script])
-    monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: planner)
+    monkeypatch.setattr("thezero.server.session.get_provider", lambda *_: planner)
     ran, asked = [], []
     as_brain_host(monkeypatch, platform)
     async with client(decider="fake", platform=platform) as (ws, s):

@@ -5,14 +5,14 @@ import pytest
 from brain_host import as_brain_host
 from PIL import Image
 
-from freefall.capture.gate import ChangeGate, downscale, encode_jpeg, fit_size
-from freefall.capture.ring import FrameRing
-from freefall.commands import parse_line, quote
-from freefall.decide.fake import FakeDecider
-from freefall.safety.gate import SafetyGate
-from freefall.safety.killswitch import KillSwitch
-from freefall.tasks import TaskStore
-from freefall.types import Frame
+from thezero.capture.gate import ChangeGate, downscale, encode_jpeg, fit_size
+from thezero.capture.ring import FrameRing
+from thezero.commands import parse_line, quote
+from thezero.decide.fake import FakeDecider
+from thezero.safety.gate import SafetyGate
+from thezero.safety.killswitch import KillSwitch
+from thezero.tasks import TaskStore
+from thezero.types import Frame
 
 
 def run(coro):
@@ -211,8 +211,8 @@ def test_ordinary_text_about_curl_and_shells_is_not_denied(platform, text):
 def test_downloaded_script_check_stays_fast_at_the_type_cap():
     # The deny check runs on every typed text up to MAX_TYPE_CHARS; inputs
     # built to make the scans restart from many places stay well under 50 ms.
-    from freefall.commands import MAX_TYPE_CHARS
-    from freefall.safety.gate import DENY_TEXT, normalize_for_deny
+    from thezero.commands import MAX_TYPE_CHARS
+    from thezero.safety.gate import DENY_TEXT, normalize_for_deny
 
     for unit in ("curl|&", "curl| a/", ". ", "sh$(", "sh <(", "sh =(", "eval `", "curl x | env ", "sh "):
         text = (unit * MAX_TYPE_CHARS)[:MAX_TYPE_CHARS]
@@ -224,8 +224,8 @@ def test_downloaded_script_check_stays_fast_at_the_type_cap():
 def test_long_whitespace_after_a_pipe_stays_fast_and_still_denies_a_shell(prefix, pad):
     # Whitespace after the pipe once backtracked against the target's own
     # leading whitespace: about 0.7 s for `curl x | ` plus 1,991 spaces.
-    from freefall.commands import MAX_TYPE_CHARS
-    from freefall.safety.gate import DENY_TEXT, normalize_for_deny
+    from thezero.commands import MAX_TYPE_CHARS
+    from thezero.safety.gate import DENY_TEXT, normalize_for_deny
 
     text = prefix + pad * (MAX_TYPE_CHARS - len(prefix))
     best = min(_deny_seconds(DENY_TEXT, normalize_for_deny, text) for _ in range(3))
@@ -239,8 +239,8 @@ def test_long_whitespace_after_a_pipe_stays_fast_and_still_denies_a_shell(prefix
 @pytest.mark.parametrize("shell", ["cmd", "pwsh", "powershell", "cmd /c", "powershell -noprofile"])
 def test_long_whitespace_after_a_windows_shell_stays_fast(shell):
     # Same shape as above: about 0.5 s for `cmd` plus 1,996 spaces.
-    from freefall.commands import MAX_TYPE_CHARS
-    from freefall.safety.gate import WINDOWS_DENY_TEXT
+    from thezero.commands import MAX_TYPE_CHARS
+    from thezero.safety.gate import WINDOWS_DENY_TEXT
 
     text = shell + " " * (MAX_TYPE_CHARS - len(shell) - 1) + "x"
     best = min(_deny_seconds(WINDOWS_DENY_TEXT, str, text) for _ in range(3))
@@ -263,7 +263,7 @@ def test_long_whitespace_after_a_windows_shell_stays_fast(shell):
     ],
 )
 def test_a_fetch_piped_into_a_shell_at_any_path_is_denied(text):
-    from freefall.safety.gate import DENY_TEXT, normalize_for_deny
+    from thezero.safety.gate import DENY_TEXT, normalize_for_deny
 
     assert DENY_TEXT.search(normalize_for_deny(text)), text
 
@@ -278,7 +278,7 @@ def test_a_fetch_piped_into_a_shell_at_any_path_is_denied(text):
     ],
 )
 def test_a_windows_command_at_any_path_is_denied(text):
-    from freefall.safety.gate import WINDOWS_DENY_TEXT
+    from thezero.safety.gate import WINDOWS_DENY_TEXT
 
     assert WINDOWS_DENY_TEXT.search(text), text
 
@@ -288,7 +288,7 @@ def test_a_windows_command_at_any_path_is_denied(text):
     ["https://example.com/del", "see https://e.x/rd for details", "curl x | grep a/sh", "curl x | tee ~/notes/sh.txt"],
 )
 def test_urls_and_other_programs_are_not_paths_to_a_command(text):
-    from freefall.safety.gate import DENY_TEXT, WINDOWS_DENY_TEXT, normalize_for_deny
+    from thezero.safety.gate import DENY_TEXT, WINDOWS_DENY_TEXT, normalize_for_deny
 
     assert not DENY_TEXT.search(normalize_for_deny(text)), text
     assert not WINDOWS_DENY_TEXT.search(text), text
@@ -397,7 +397,7 @@ def test_urls_and_other_programs_are_not_paths_to_a_command(text):
     ],
 )
 def test_a_fetch_run_by_an_interpreter_or_another_shell_spelling_is_denied(text):
-    from freefall.safety.gate import DENY_TEXT, normalize_for_deny
+    from thezero.safety.gate import DENY_TEXT, normalize_for_deny
 
     assert DENY_TEXT.search(normalize_for_deny(text)), text
 
@@ -425,14 +425,14 @@ def test_a_fetch_run_by_an_interpreter_or_another_shell_spelling_is_denied(text)
     ],
 )
 def test_a_fetch_read_as_data_by_an_interpreter_is_not_denied(text):
-    from freefall.safety.gate import DENY_TEXT, normalize_for_deny
+    from thezero.safety.gate import DENY_TEXT, normalize_for_deny
 
     assert not DENY_TEXT.search(normalize_for_deny(text)), text
 
 
 def test_typing_a_markdown_table_of_tool_names_is_allowed(monkeypatch):
-    from freefall.commands import Command
-    from freefall.safety.gate import SafetyGate
+    from thezero.commands import Command
+    from thezero.safety.gate import SafetyGate
 
     table = (
         "| Tool | Fetch | Runtime |\n"
@@ -484,7 +484,7 @@ def test_typing_a_markdown_table_of_tool_names_is_allowed(monkeypatch):
     ],
 )
 def test_powershell_and_cmd_spellings_are_denied(text):
-    from freefall.safety.gate import windows_deny
+    from thezero.safety.gate import windows_deny
 
     assert windows_deny(text), text
 
@@ -503,14 +503,14 @@ def test_powershell_and_cmd_spellings_are_denied(text):
     ],
 )
 def test_carets_and_parentheses_in_prose_or_code_are_not_windows_commands(text):
-    from freefall.safety.gate import windows_deny
+    from thezero.safety.gate import windows_deny
 
     assert not windows_deny(text), text
 
 
 def test_the_windows_gate_reads_text_without_carets(monkeypatch):
-    from freefall.commands import Command
-    from freefall.safety.gate import SafetyGate
+    from thezero.commands import Command
+    from thezero.safety.gate import SafetyGate
 
     as_brain_host(monkeypatch, "windows")
     gate = SafetyGate(platform="windows")
@@ -586,8 +586,8 @@ def test_task_store(tmp_path):
 
 
 def test_run_logs_are_owner_only(tmp_path):
-    from freefall.clock import SessionClock
-    from freefall.telemetry import Telemetry, read_run
+    from thezero.clock import SessionClock
+    from thezero.telemetry import Telemetry, read_run
 
     t = Telemetry(tmp_path / "runs", SessionClock())
     t.event("x", text="typed secret")

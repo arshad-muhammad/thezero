@@ -4,10 +4,10 @@ import asyncio
 
 import pytest
 
-from freefall.config import Config
-from freefall.providers.fake import FakeProvider
-from freefall.server.session import Session
-from freefall.types import Frame
+from thezero.config import Config
+from thezero.providers.fake import FakeProvider
+from thezero.server.session import Session
+from thezero.types import Frame
 from test_brain import _clicks, _live, _screen_moves_after_each_action
 
 

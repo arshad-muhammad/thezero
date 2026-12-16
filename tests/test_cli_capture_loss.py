@@ -7,14 +7,14 @@ from types import SimpleNamespace
 import pytest
 from PIL import Image
 
-from freefall import cli, providers
-from freefall.act import backend
-from freefall.act.quartz import DryRunBackend
-from freefall.capture import backends, displays
-from freefall.config import Config
-from freefall.providers.fake import FakeProvider
-from freefall.telemetry import read_run
-from freefall.types import DisplayGeometry
+from thezero import cli, providers
+from thezero.act import backend
+from thezero.act.quartz import DryRunBackend
+from thezero.capture import backends, displays
+from thezero.config import Config
+from thezero.providers.fake import FakeProvider
+from thezero.telemetry import read_run
+from thezero.types import DisplayGeometry
 
 
 @pytest.mark.parametrize("when", ["startup", "between turns", "during turn"])

@@ -8,13 +8,13 @@ import json
 import httpx
 import pytest
 
-from freefall.brain import RunResult
-from freefall.config import Config
-from freefall.providers import get_provider
-from freefall.providers.base import Message, ProviderError
-from freefall.redact import error_text
-from freefall.server.session import failure_message
-from freefall.types import Frame
+from thezero.brain import RunResult
+from thezero.config import Config
+from thezero.providers import get_provider
+from thezero.providers.base import Message, ProviderError
+from thezero.redact import error_text
+from thezero.server.session import failure_message
+from thezero.types import Frame
 
 import test_brain
 

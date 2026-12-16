@@ -20,10 +20,10 @@ import pytest
 from jsonschema import Draft202012Validator
 from PIL import Image
 
-import freefall
-from freefall.config import Config
-from freefall.server import session as session_mod
-from freefall.server.session import HEADER, MODES, Session
+import thezero
+from thezero.config import Config
+from thezero.server import session as session_mod
+from thezero.server.session import HEADER, MODES, Session
 
 SPEC_NAME = "protocol/freefall-protocol.v1.json"
 C2B, B2C = "client-to-brain", "brain-to-client"
@@ -40,7 +40,7 @@ ROOT = repo_root()
 SPEC = json.loads((ROOT / SPEC_NAME).read_text(encoding="utf-8"))
 DEFS = SPEC["$defs"]
 VALIDATOR = Draft202012Validator(SPEC)
-PKG = Path(freefall.__file__).resolve().parent
+PKG = Path(thezero.__file__).resolve().parent
 
 
 def events(direction: str) -> dict[str, str]:
@@ -235,8 +235,8 @@ DELETING_COMBOS = ("press cmd+delete", "press shift+del")
 
 
 def confirmed_combo(session) -> str:
-    from freefall.commands import parse_line
-    from freefall.server.dispatch import WireGate
+    from thezero.commands import parse_line
+    from thezero.server.dispatch import WireGate
 
     gate = WireGate(session, None)
     for line in DELETING_COMBOS:
@@ -253,8 +253,8 @@ def test_every_frame_of_a_fake_dry_run_session_validates(brain_os, monkeypatch):
     # client names no platform).
     from types import SimpleNamespace
 
-    from freefall import platforms
-    from freefall.act import keys
+    from thezero import platforms
+    from thezero.act import keys
 
     for module in (keys, platforms):
         monkeypatch.setattr(module, "sys", SimpleNamespace(platform=brain_os))

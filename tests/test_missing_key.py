@@ -5,8 +5,8 @@ import asyncio
 import pytest
 from test_firstrun import _session
 
-from freefall.config import Config
-from freefall.server.dispatch import MissingKey
+from thezero.config import Config
+from thezero.server.dispatch import MissingKey
 
 
 def test_missing_key_is_raised_before_any_work(monkeypatch):

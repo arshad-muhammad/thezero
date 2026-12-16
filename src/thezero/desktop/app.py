@@ -1,0 +1,488 @@
+"""Local Control Center web server + Edge app window + floating overlay coordinator."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import shutil
+import subprocess
+import threading
+import webbrowser
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
+
+from ..config import load_config, split_spec
+from .overlay import FloatingOverlay
+from .secrets import apply_keys_to_env, load_keys, load_settings, save_key, save_settings
+
+CONTROL_HOST = "127.0.0.1"
+CONTROL_PORT = 8768
+
+_EDGE_PATHS = [
+    Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"))
+    / "Microsoft"
+    / "Edge"
+    / "Application"
+    / "msedge.exe",
+    Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Microsoft" / "Edge" / "Application" / "msedge.exe",
+]
+
+
+def _open_app_window(url: str) -> None:
+    for edge in _EDGE_PATHS:
+        if edge.is_file():
+            subprocess.Popen([str(edge), f"--app={url}", "--window-size=920,740"], close_fds=True)
+            return
+    chrome = shutil.which("chrome.exe") or shutil.which("chrome")
+    if chrome:
+        subprocess.Popen([chrome, f"--app={url}", "--window-size=920,740"], close_fds=True)
+        return
+    webbrowser.open(url)
+
+
+_DASHBOARD_HTML = """<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>thezero Desktop — Setup &amp; Voice Control</title>
+  <link rel="icon" href="/assets/logo-bg.png" />
+  <style>
+    :root {
+      --ink: #0B1221;
+      --ink-2: #475569;
+      --accent: #007BFF;
+      --accent-deep: #005CE6;
+      --border: #E2E8F0;
+      --surface: #FFFFFF;
+      --bg: #F4F8FF;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif;
+      background: var(--bg);
+      color: var(--ink);
+    }
+    .hero {
+      background: linear-gradient(135deg, #DCEBFF 0%, #EFF6FF 55%, #D6E7FF 100%);
+      padding: 28px 24px 36px;
+      border-bottom: 1px solid rgba(15, 23, 42, 0.08);
+    }
+    .wrap { max-width: 820px; margin: 0 auto; }
+    .brand { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+    .brand-left { display: flex; align-items: center; gap: 10px; font-weight: 800; font-size: 20px; letter-spacing: -0.02em; }
+    .badge {
+      display: inline-flex; align-items: center; gap: 6px;
+      background: rgba(255,255,255,0.85); border: 1px solid rgba(255,255,255,0.9);
+      padding: 5px 12px; border-radius: 999px; font-size: 12px; font-weight: 600;
+    }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: #1FA971; }
+    .hero h1 { margin: 16px 0 6px; font-size: 30px; letter-spacing: -0.03em; }
+    .hero p { margin: 0; color: rgba(11,18,33,0.78); font-size: 14.5px; }
+    .main { padding: 24px; margin-top: -18px; }
+    .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+    @media (max-width: 720px) { .grid { grid-template-columns: 1fr; } }
+    .card {
+      background: var(--surface); border: 1px solid var(--border);
+      border-radius: 20px; padding: 20px;
+      box-shadow: 0 12px 36px -18px rgba(15, 23, 42, 0.14);
+    }
+    .card h2 { margin: 0 0 4px; font-size: 15px; }
+    .sub { margin: 0 0 14px; font-size: 12.5px; color: var(--ink-2); }
+    label { display: block; font-size: 12px; font-weight: 600; margin: 10px 0 5px; color: #334155; }
+    select, input {
+      width: 100%; padding: 9px 11px; border-radius: 10px; border: 1px solid #CBD5E1;
+      font-size: 13px; background: #FFF; color: var(--ink);
+    }
+    input:focus, select:focus { outline: 2px solid rgba(255,90,54,0.28); border-color: var(--accent); }
+    .row { display: flex; gap: 8px; align-items: center; margin-top: 12px; flex-wrap: wrap; }
+    .btn {
+      border: 0; border-radius: 999px; padding: 9px 16px; font-size: 12.5px;
+      font-weight: 700; cursor: pointer; display: inline-flex; align-items: center; gap: 6px;
+    }
+    .btn-primary { background: var(--ink); color: #FFF; }
+    .btn-primary:hover { background: #162038; }
+    .btn-coral { background: var(--accent); color: #FFF; }
+    .btn-coral:hover { background: var(--accent-deep); }
+    .btn-ghost { background: #F1F5F9; color: var(--ink); }
+    .status-box {
+      margin-top: 12px; padding: 10px 12px; border-radius: 10px;
+      background: #F8FAFC; border: 1px solid var(--border); font-size: 12px; color: #334155;
+    }
+    .full { grid-column: 1 / -1; display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
+  </style>
+</head>
+<body>
+  <section class="hero">
+    <div class="wrap">
+      <div class="brand">
+        <div class="brand-left">
+          <img src="/assets/logo-transparent.png" alt="thezero" width="32" height="32" style="object-fit:contain;" />
+          <span>thezero Desktop</span>
+        </div>
+        <div class="badge"><span class="dot"></span><span id="overlayStatus">Overlay Active</span></div>
+      </div>
+      <h1>Talk, it clicks.</h1>
+      <p>Keys stay encrypted on this PC with Windows DPAPI. Click the floating orb anytime to speak.</p>
+    </div>
+  </section>
+
+  <main class="main">
+    <div class="wrap grid">
+      <div class="card">
+        <h2>1. Model &amp; Provider</h2>
+        <p class="sub">Pick any cloud or local model. Saved immediately.</p>
+        <label for="vendor">Provider</label>
+        <select id="vendor" onchange="syncDefaults()">
+          <option value="gemini">Google Gemini</option>
+          <option value="openai">OpenAI</option>
+          <option value="anthropic">Anthropic Claude</option>
+          <option value="openrouter">OpenRouter</option>
+          <option value="deepseek">DeepSeek</option>
+          <option value="ollama">Ollama (Local)</option>
+        </select>
+        <label for="model">Model ID</label>
+        <input id="model" value="gemini-3.1-flash-lite" />
+        <label for="apiKey">API Key (DPAPI-encrypted locally)</label>
+        <input id="apiKey" type="password" placeholder="Paste key (leave blank to keep saved)" />
+        <div class="row">
+          <button class="btn btn-primary" onclick="saveConfig()">Save &amp; Connect</button>
+          <button class="btn btn-ghost" onclick="pingKey()">Test Key</button>
+        </div>
+        <div class="status-box" id="keyStatus">Loading saved setup...</div>
+      </div>
+
+      <div class="card">
+        <h2>2. Voice &amp; Safety Mode</h2>
+        <p class="sub">Choose how TheZero hears you and executes actions.</p>
+        <label for="stt">Speech-to-Text</label>
+        <select id="stt">
+          <option value="gemini:gemini-3.1-flash-lite">Gemini STT (uses Gemini key)</option>
+          <option value="openai:gpt-4o-mini-transcribe">OpenAI Transcribe (uses OpenAI key)</option>
+          <option value="parakeet:v3">Parakeet v3 (Offline on this PC)</option>
+          <option value="whisper-local">Whisper Local (127.0.0.1:8178)</option>
+        </select>
+        <label for="voiceMode">Listening Mode</label>
+        <select id="voiceMode">
+          <option value="continuous">Continuous (Ambient wake-word &amp; hands-free)</option>
+          <option value="manual">Manual (Click orb to start/stop)</option>
+        </select>
+        <div style="display:grid; grid-template-columns:1fr 1fr; gap:10px;">
+          <div>
+            <label for="wakeWord">Wake Word ("TheZero")</label>
+            <select id="wakeWord">
+              <option value="true">Enabled (local VAD + wake)</option>
+              <option value="false">Hotkey / click only</option>
+            </select>
+          </div>
+          <div>
+            <label for="hotkey">Global Activation Hotkey</label>
+            <select id="hotkey">
+              <option value="ctrl+space">Ctrl + Space</option>
+              <option value="ctrl+shift+space">Ctrl + Shift + Space</option>
+              <option value="alt+space">Alt + Space</option>
+              <option value="f9">F9</option>
+              <option value="">Disabled</option>
+            </select>
+          </div>
+        </div>
+        <div style="display:grid; grid-template-columns:1fr 1fr; gap:10px;">
+          <div>
+            <label for="allowCloudStt">Voice Privacy &amp; Cloud STT</label>
+            <select id="allowCloudStt">
+              <option value="true">Active sessions only (ambient stays local)</option>
+              <option value="false">Local STT only (never send audio)</option>
+            </select>
+          </div>
+          <div>
+            <label for="speakReplies">Spoken Voice Replies</label>
+            <select id="speakReplies">
+              <option value="false">Muted (text &amp; orb status only)</option>
+              <option value="true">Speak answers (barge-in supported)</option>
+            </select>
+          </div>
+        </div>
+        <label for="mode">Execution Mode</label>
+        <select id="mode">
+          <option value="live">Live (Real mouse, keyboard &amp; open)</option>
+          <option value="dry-run">Dry-run (Preview only, clicks nothing)</option>
+        </select>
+        <label for="decider">Safety Checker</label>
+        <select id="decider">
+          <option value="local">Local fast checker (offline)</option>
+          <option value="structured">Same model (structured JSON)</option>
+        </select>
+        <label for="confirmations">Confirmations</label>
+        <select id="confirmations">
+          <option value="false">Auto-run Return &amp; clicks (hard deny &amp; Close still ask)</option>
+          <option value="true">Ask before every Return / Send / Delete</option>
+        </select>
+        <div class="row">
+          <button class="btn btn-ghost" onclick="saveConfig()">Apply Mode</button>
+        </div>
+      </div>
+
+      <div class="card full">
+        <div>
+          <h2>3. Floating Overlay &amp; Quick Task</h2>
+          <p class="sub" style="margin:0;">The floating orb stays on top across Chrome, Notepad, and all apps. Press <b>Esc twice</b> anytime to stop.</p>
+        </div>
+        <div class="row" style="margin:0;">
+          <input id="quickTask" style="width:260px;" placeholder='e.g. open Chrome, YouTube, Instagram' />
+          <button class="btn btn-coral" onclick="runQuickTask()">Run Now</button>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <script>
+    const MODEL_DEFAULTS = {
+      gemini: "gemini-3.1-flash-lite",
+      openai: "gpt-6-luna",
+      anthropic: "claude-haiku-5-5",
+      openrouter: "google/gemini-3.1-flash-lite",
+      deepseek: "deepseek-flash",
+      ollama: "qwen3-vl:8b",
+    };
+
+    function syncDefaults() {
+      const v = document.getElementById("vendor").value;
+      document.getElementById("model").value = MODEL_DEFAULTS[v] || "";
+    }
+
+    async function refresh() {
+      const r = await fetch("/api/status");
+      const data = await r.json();
+      const [v, m] = (data.settings.provider || "gemini:gemini-3.1-flash-lite").split(":", 2);
+      document.getElementById("vendor").value = v || "gemini";
+      document.getElementById("model").value = m || MODEL_DEFAULTS[v] || "";
+      document.getElementById("stt").value = data.settings.stt || "gemini:gemini-3.1-flash-lite";
+      document.getElementById("voiceMode").value = data.settings.voice_mode || "continuous";
+      document.getElementById("wakeWord").value = String(data.settings.wake_word !== false);
+      document.getElementById("hotkey").value = data.settings.hotkey ?? "ctrl+space";
+      document.getElementById("allowCloudStt").value = String(data.settings.allow_cloud_stt !== false);
+      document.getElementById("speakReplies").value = String(data.settings.speak_replies === true);
+      document.getElementById("mode").value = data.settings.mode || "live";
+      document.getElementById("decider").value = (data.settings.decider || "").startsWith("structured:") ? "structured" : "local";
+      document.getElementById("confirmations").value = String(data.settings.confirmations === true);
+      const saved = data.saved_vendors.length ? "Saved keys: " + data.saved_vendors.join(", ") : "No API keys saved yet.";
+      document.getElementById("keyStatus").textContent = saved + (data.settings.account_email ? " · Account: " + data.settings.account_email : "");
+    }
+
+    async function saveConfig() {
+      const vendor = document.getElementById("vendor").value;
+      const model = document.getElementById("model").value.trim();
+      const apiKey = document.getElementById("apiKey").value.trim();
+      const provider = vendor + ":" + model;
+      const decChoice = document.getElementById("decider").value;
+      const decider = decChoice === "structured" ? "structured:" + provider : "local";
+      const body = {
+        provider,
+        stt: document.getElementById("stt").value,
+        voice_mode: document.getElementById("voiceMode").value,
+        wake_word: document.getElementById("wakeWord").value === "true",
+        hotkey: document.getElementById("hotkey").value,
+        allow_cloud_stt: document.getElementById("allowCloudStt").value === "true",
+        speak_replies: document.getElementById("speakReplies").value === "true",
+        mode: document.getElementById("mode").value,
+        decider,
+        confirmations: document.getElementById("confirmations").value === "true",
+        vendor,
+        api_key: apiKey,
+      };
+      const r = await fetch("/api/settings", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify(body),
+      });
+      const out = await r.json();
+      document.getElementById("apiKey").value = "";
+      document.getElementById("keyStatus").textContent = out.message || "Saved!";
+    }
+
+    async function pingKey() {
+      document.getElementById("keyStatus").textContent = "Testing connection...";
+      const vendor = document.getElementById("vendor").value;
+      const model = document.getElementById("model").value.trim();
+      const apiKey = document.getElementById("apiKey").value.trim();
+      const r = await fetch("/api/ping", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({spec: vendor + ":" + model, vendor, api_key: apiKey}),
+      });
+      const out = await r.json();
+      document.getElementById("keyStatus").textContent = out.message;
+    }
+
+    async function runQuickTask() {
+      const text = document.getElementById("quickTask").value.trim();
+      if (!text) return;
+      await fetch("/api/overlay/run", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({text}),
+      });
+      document.getElementById("quickTask").value = "";
+    }
+
+    refresh();
+  </script>
+</body>
+</html>
+"""
+
+
+def _make_handler(overlay: FloatingOverlay):
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, _fmt, *args):
+            return
+
+        def _send_cors(self) -> None:
+            origin = self.headers.get("Origin", "")
+            if origin in {"http://localhost:3000", "http://127.0.0.1:3000", f"http://{CONTROL_HOST}:{CONTROL_PORT}"}:
+                self.send_header("Access-Control-Allow-Origin", origin)
+                self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+                self.send_header("Access-Control-Allow-Headers", "Content-Type")
+
+        def _json(self, code: int, data: dict[str, Any]) -> None:
+            raw = json.dumps(data).encode("utf-8")
+            self.send_response(code)
+            self._send_cors()
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _read_json(self) -> dict[str, Any]:
+            n = int(self.headers.get("Content-Length", "0") or "0")
+            if n <= 0 or n > 65536:
+                return {}
+            return json.loads(self.rfile.read(n).decode("utf-8"))
+
+        def do_OPTIONS(self):
+            self.send_response(HTTPStatus.NO_CONTENT)
+            self._send_cors()
+            self.end_headers()
+
+        def do_GET(self):
+            path = urlparse(self.path).path
+            if path == "/":
+                raw = _DASHBOARD_HTML.encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+            if path.startswith("/assets/"):
+                name = path.removeprefix("/assets/")
+                if name in {"logo-bg.png", "logo-text.png", "logo-transparent.png"}:
+                    asset = Path(__file__).resolve().parents[1] / "assets" / name
+                    if asset.is_file():
+                        raw = asset.read_bytes()
+                        self.send_response(200)
+                        self.send_header("Content-Type", "image/png")
+                        self.send_header("Content-Length", str(len(raw)))
+                        self.end_headers()
+                        self.wfile.write(raw)
+                        return
+            if path == "/api/status":
+                apply_keys_to_env()
+                self._json(
+                    200,
+                    {
+                        "ok": True,
+                        "settings": load_settings(),
+                        "saved_vendors": sorted(load_keys().keys()),
+                    },
+                )
+                return
+            self._json(404, {"error": "not found"})
+
+        def do_POST(self):
+            path = urlparse(self.path).path
+            body = self._read_json()
+            if path in ("/api/settings", "/api/handoff"):
+                vendor = str(body.get("vendor") or "").strip().lower()
+                api_key = str(body.get("api_key") or "").strip()
+                if not vendor and body.get("provider"):
+                    vendor, _ = split_spec(str(body["provider"]))
+                if vendor and api_key:
+                    save_key(vendor, api_key)
+                saved = save_settings(body)
+                apply_keys_to_env(overwrite=bool(api_key))
+                if overlay.root is not None:
+                    overlay.root.after(0, lambda: overlay.mode_var.set(str(saved.get("mode", "live")).upper()))
+                    if hasattr(overlay, "reload_voice_settings"):
+                        overlay.reload_voice_settings()
+                msg = f"Saved {saved['provider']} ({'key encrypted with DPAPI' if api_key else 'settings updated'})."
+                self._json(200, {"ok": True, "settings": saved, "message": msg})
+                return
+            if path == "/api/ping":
+                apply_keys_to_env()
+                spec = str(body.get("spec") or load_settings()["provider"])
+                vendor = str(body.get("vendor") or "").strip().lower()
+                api_key = str(body.get("api_key") or "").strip()
+                if not vendor:
+                    vendor, _ = split_spec(spec)
+                if vendor and api_key:
+                    save_key(vendor, api_key)
+                    apply_keys_to_env(overwrite=True)
+                from ..cli import _ping
+
+                cfg = load_config(None, {"provider": spec})
+                ok, detail = asyncio.run(_ping(spec, cfg))
+                self._json(200, {"ok": ok, "status": "ok" if ok else "fail", "message": f"{spec}: {detail}"})
+                return
+            if path == "/api/overlay/run":
+                text = str(body.get("text") or "").strip()
+                if not text:
+                    self._json(400, {"error": "text is required"})
+                    return
+                overlay.runner.run_text(text)
+                self._json(200, {"ok": True})
+                return
+            if path == "/api/overlay/stop":
+                overlay.runner.stop()
+                self._json(200, {"ok": True})
+                return
+            self._json(404, {"error": "not found"})
+
+    return Handler
+
+
+def launch_desktop_ui(open_dashboard: bool = True) -> int:
+    """Start the local Control Center server and show the floating TheZero orb overlay."""
+    apply_keys_to_env()
+    url = f"http://{CONTROL_HOST}:{CONTROL_PORT}"
+
+    overlay_holder: list[FloatingOverlay] = []
+
+    def open_dash():
+        _open_app_window(url)
+
+    def quit_all():
+        if overlay_holder:
+            overlay_holder[0].close()
+
+    overlay = FloatingOverlay(on_open_dashboard=open_dash, on_quit=quit_all)
+    overlay_holder.append(overlay)
+
+    server = ThreadingHTTPServer((CONTROL_HOST, CONTROL_PORT), _make_handler(overlay))
+    srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    srv_thread.start()
+
+    if open_dashboard:
+        open_dash()
+
+    try:
+        overlay.start()
+    finally:
+        server.shutdown()
+        server.server_close()
+    return 0

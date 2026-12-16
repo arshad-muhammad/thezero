@@ -163,10 +163,10 @@ export function CompareSection() {
               </span>
             </div>
             <div className="col-span-4 px-5 py-4 flex items-center gap-2 text-[14px] font-bold text-slate-500">
-              <span className="inline-flex h-5 w-5 items-center justify-center rounded-full bg-sky-100 text-sky-600 text-[10px] font-extrabold">
-                S
+              <span className="inline-flex h-5 w-5 items-center justify-center rounded-full bg-slate-100 text-slate-600 text-[10px] font-extrabold">
+                C
               </span>
-              <span>Skydive</span>
+              <span>Cloud-only agents</span>
             </div>
 
             {/* Data Rows */}

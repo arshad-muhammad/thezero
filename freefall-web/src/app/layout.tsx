@@ -2,9 +2,9 @@ import type { Metadata } from "next";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "TheZero — Talk, it clicks.",
+  title: "TheZero | Speak, it listens.",
   description:
-    "Open-source voice and screen agent for Windows and macOS. Speak naturally, watch TheZero plan every click, and control your computer with any model.",
+    "Voice and screen agent for Windows and macOS that works with any model. Speak naturally, see live steps, and keep ambient mic audio local.",
 };
 
 export default function RootLayout({

@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <b>Voice and vision computer-use agent with continuous listening, an always-on-top desktop overlay, and bring-your-own API keys.</b>
+  <b>The top alternative to OpenAI Skydive. Speak, it listens. Voice and screen agent for Windows that works with any model.</b>
 </p>
 
 ---

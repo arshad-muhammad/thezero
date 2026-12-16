@@ -101,12 +101,12 @@ export function HeroSection() {
           {/* Hero copy */}
           <div className="mx-auto max-w-2xl text-center">
             <h1 className="text-[40px] sm:text-[58px] font-extrabold tracking-[-0.035em] leading-[1.04] text-[#0B1221]">
-              Talk, it clicks.
+              Speak, it listens.
             </h1>
             <p className="mt-4 mx-auto max-w-lg text-[15px] sm:text-[16.5px] leading-relaxed font-medium text-[#1E293B]/85">
-              Open-source voice and screen control for Windows &amp; macOS. Click
-              the floating orb, speak naturally, and watch TheZero click, type,
-              and navigate with any model.
+              Voice and screen agent for Windows and macOS that works with any
+              model. Click the floating orb, speak naturally, and let TheZero
+              handle every click, tab, and workflow.
             </p>
             <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
               <Link

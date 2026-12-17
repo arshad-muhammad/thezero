@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import queue
 import shutil
 import subprocess
 import threading
@@ -217,6 +218,13 @@ _DASHBOARD_HTML = """<!doctype html>
           <option value="local">Local fast checker (offline)</option>
           <option value="structured">Same model (structured JSON)</option>
         </select>
+        <label for="companionMode">Companion Architecture</label>
+        <select id="companionMode">
+          <option value="standard">Standard (Local instant + turn-based Vision Brain)</option>
+          <option value="live">Live Companion (Skydive-style streaming audio + vision)</option>
+        </select>
+        <label for="liveProvider">Live Companion Model (when Live Companion is active)</label>
+        <input id="liveProvider" value="gemini-live:gemini-4-live" />
         <label for="confirmations">Confirmations</label>
         <select id="confirmations">
           <option value="false">Auto-run Return &amp; clicks (hard deny &amp; Close still ask)</option>
@@ -269,6 +277,8 @@ _DASHBOARD_HTML = """<!doctype html>
       document.getElementById("speakReplies").value = String(data.settings.speak_replies === true);
       document.getElementById("mode").value = data.settings.mode || "live";
       document.getElementById("decider").value = (data.settings.decider || "").startsWith("structured:") ? "structured" : "local";
+      document.getElementById("companionMode").value = data.settings.companion_mode || "standard";
+      document.getElementById("liveProvider").value = data.settings.live_provider || "gemini-live:gemini-4-live";
       document.getElementById("confirmations").value = String(data.settings.confirmations === true);
       const saved = data.saved_vendors.length ? "Saved keys: " + data.saved_vendors.join(", ") : "No API keys saved yet.";
       document.getElementById("keyStatus").textContent = saved + (data.settings.account_email ? " · Account: " + data.settings.account_email : "");
@@ -291,6 +301,8 @@ _DASHBOARD_HTML = """<!doctype html>
         speak_replies: document.getElementById("speakReplies").value === "true",
         mode: document.getElementById("mode").value,
         decider,
+        companion_mode: document.getElementById("companionMode").value,
+        live_provider: document.getElementById("liveProvider").value.trim() || "gemini-live:gemini-4-live",
         confirmations: document.getElementById("confirmations").value === "true",
         vendor,
         api_key: apiKey,
@@ -393,14 +405,53 @@ def _make_handler(overlay: FloatingOverlay):
                         return
             if path == "/api/status":
                 apply_keys_to_env()
+                snap = overlay.runner.snapshot() if getattr(overlay, "runner", None) is not None else {}
                 self._json(
                     200,
                     {
                         "ok": True,
                         "settings": load_settings(),
                         "saved_vendors": sorted(load_keys().keys()),
+                        "snapshot": snap,
                     },
                 )
+                return
+            if path == "/api/events":
+                runner = getattr(overlay, "runner", None)
+                if runner is None:
+                    self._json(503, {"error": "runner unavailable"})
+                    return
+                q: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=64)
+
+                def _on_ev(ev: dict[str, Any]) -> None:
+                    try:
+                        q.put_nowait(ev)
+                    except queue.Full:
+                        pass
+
+                self.send_response(200)
+                self._send_cors()
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Connection", "keep-alive")
+                self.end_headers()
+                runner.subscribe_events(_on_ev)
+                try:
+                    init = json.dumps({"type": "snapshot", **runner.snapshot()}).encode("utf-8")
+                    self.wfile.write(b"data: " + init + b"\n\n")
+                    self.wfile.flush()
+                    while True:
+                        try:
+                            ev = q.get(timeout=15.0)
+                            payload = json.dumps(ev).encode("utf-8")
+                            self.wfile.write(b"data: " + payload + b"\n\n")
+                        except queue.Empty:
+                            self.wfile.write(b": keepalive\n\n")
+                        self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    pass
+                finally:
+                    runner.unsubscribe_events(_on_ev)
                 return
             self._json(404, {"error": "not found"})
 
@@ -419,7 +470,8 @@ def _make_handler(overlay: FloatingOverlay):
                 if overlay.root is not None:
                     overlay.root.after(0, lambda: overlay.mode_var.set(str(saved.get("mode", "live")).upper()))
                     if hasattr(overlay, "reload_voice_settings"):
-                        overlay.reload_voice_settings()
+                        start_active = bool(body.get("start_active", path == "/api/handoff"))
+                        overlay.reload_voice_settings(start_active=start_active)
                 msg = f"Saved {saved['provider']} ({'key encrypted with DPAPI' if api_key else 'settings updated'})."
                 self._json(200, {"ok": True, "settings": saved, "message": msg})
                 return
@@ -450,6 +502,22 @@ def _make_handler(overlay: FloatingOverlay):
             if path == "/api/overlay/stop":
                 overlay.runner.stop()
                 self._json(200, {"ok": True})
+                return
+            if path == "/api/overlay/pause":
+                self._json(200, {"ok": overlay.runner.pause_task()})
+                return
+            if path == "/api/overlay/resume":
+                self._json(200, {"ok": overlay.runner.resume_task()})
+                return
+            if path == "/api/overlay/steer":
+                text = str(body.get("text") or "").strip()
+                if not text:
+                    self._json(400, {"error": "text is required"})
+                    return
+                ok = overlay.runner.steer_task(text)
+                if not ok:
+                    overlay.runner.run_text(text)
+                self._json(200, {"ok": True, "steered": ok})
                 return
             self._json(404, {"error": "not found"})
 

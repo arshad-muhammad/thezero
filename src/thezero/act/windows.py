@@ -224,6 +224,26 @@ class WindowsBackend:
             flags |= KEYEVENTF_EXTENDEDKEY
         return [_key_input(vk=vk, scan=scan, flags=flags)]
 
+    def _resolve_vk(self, key: str) -> int | None:
+        vk = VK_NAMES.get(key)
+        if vk is None:
+            return None
+        # Punctuation keys vary across non-US keyboard layouts; consult the active layout when available.
+        if len(key) == 1 and not key.isalnum():
+            scan_fn = getattr(self._user32, "VkKeyScanExW", None)
+            layout_fn = getattr(self._user32, "GetKeyboardLayout", None)
+            if scan_fn is not None and layout_fn is not None:
+                try:
+                    hkl = layout_fn(0)
+                    res = int(ctypes.c_short(scan_fn(ord(key), hkl)).value)
+                    lo = res & 0xFF
+                    mods = (res >> 8) & 0xFF
+                    if lo != 0xFF and res != -1 and (mods & 0x06) == 0:
+                        return lo
+                except Exception:
+                    pass
+        return vk
+
     def post(self, e: OSEvent) -> None:
         if e.kind == "sleep":
             time.sleep(e.ms / 1000.0)
@@ -253,7 +273,7 @@ class WindowsBackend:
             self._dispatch(inputs)
             return
         if e.kind in {"key_down", "key_up"}:
-            vk = VK_NAMES.get(e.key or "")  # already canonicalized by the parser
+            vk = self._resolve_vk(e.key or "")  # already canonicalized by the parser
             if vk is None:
                 raise ValueError(f"unavailable key on Windows: {e.key!r}")
             self._dispatch(self._vk_inputs(vk, up=e.kind == "key_up"))
@@ -440,12 +460,40 @@ def open_target_windows(target: str) -> str:
         return normalized
 
     key = raw.lower()
-    if key in _WIN_KNOWN_FOLDERS:
-        folder = Path.home() / _WIN_KNOWN_FOLDERS[key]
-        if folder.exists():
-            os.startfile(str(folder))
-            _wait_for_window(before_hwnd, timeout_s=1.4)
-            return str(folder)
+    if key in _WIN_KNOWN_FOLDERS or (":" in raw and Path(raw).is_dir()) or raw.startswith("\\\\"):
+        from .explorer import navigate_explorer
+
+        nav = navigate_explorer(raw)
+        if nav.ok and nav.path:
+            return nav.path
+        if key in _WIN_KNOWN_FOLDERS:
+            folder = Path.home() / _WIN_KNOWN_FOLDERS[key]
+            if folder.exists():
+                os.startfile(str(folder))
+                _wait_for_window(before_hwnd, timeout_s=1.4)
+                return str(folder)
+
+    if key in {"explorer", "file explorer"}:
+        from .explorer import find_explorer_windows
+        from .windows_uia import focus_window
+
+        existing = find_explorer_windows()
+        if existing and focus_window(int(existing[0]["hwnd"])):
+            return str(existing[0].get("title") or "File Explorer")
+
+    if key in {"chrome", "google chrome"} or key.startswith(("chrome ", "google chrome ")):
+        from .chrome import open_chrome_smart
+
+        prof = ""
+        if key.startswith("google chrome "):
+            prof = raw[len("google chrome ") :].strip()
+        elif key.startswith("chrome "):
+            prof = raw[len("chrome ") :].strip()
+        res = open_chrome_smart(prof)
+        if res.ok:
+            return res.reason or res.title or "Google Chrome"
+        if res.status == "needs_user":
+            raise RuntimeError(res.reason)
 
     candidates = _WIN_APP_ALIASES.get(key, [])
     if not candidates:

@@ -1,4 +1,4 @@
-"""Energy VAD with adaptive noise floor and hangover. Pure Python.
+"""Energy + acoustic/Silero-ONNX VAD with adaptive noise floor, hangover, and playback ducking.
 
 The utterance ends after `hangover_ms` of silence. A steady sound below the
 speech level (a fan or a hum close to the mic) is not silence to an energy
@@ -8,15 +8,16 @@ at least `noise_escape_db` under its loudest part and within
 `noise_steady_db` of one level for `noise_escape_ms`, the utterance ends
 anyway. Speech rises and falls by more than that from syllable to syllable,
 so it is never taken for that noise.
-A shorter hangover was measured and dropped: below 500 ms it cut off words
-said after a short pause (docs/benchmarks.md, end-of-speech replay).
 """
 
 from __future__ import annotations
 
 import array
 import math
+import os
 from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable
 
 
 def rms_dbfs(pcm: bytes) -> float:
@@ -28,6 +29,108 @@ def rms_dbfs(pcm: bytes) -> float:
     if acc <= 0:
         return -120.0
     return 20 * math.log10(math.sqrt(acc) / 32768.0)
+
+
+def zero_crossing_rate(pcm: bytes) -> float:
+    """Fraction of adjacent sample pairs crossing zero (0.0 .. 1.0)."""
+    s = array.array("h")
+    s.frombytes(pcm[: len(pcm) // 2 * 2])
+    if len(s) < 2:
+        return 0.0
+    crossings = sum(1 for i in range(1, len(s)) if (s[i - 1] < 0 <= s[i]) or (s[i - 1] >= 0 > s[i]))
+    return crossings / (len(s) - 1)
+
+
+def is_speech_like(pcm: bytes) -> bool:
+    """Reject high-frequency/impulsive non-speech clicks while passing speech and tones."""
+    s = array.array("h")
+    s.frombytes(pcm[: len(pcm) // 2 * 2])
+    if len(s) < 16:
+        return True
+    peak = max(abs(x) for x in s)
+    if peak == 0:
+        return False
+    rms = math.sqrt(sum(x * x for x in s) / len(s))
+    crest = peak / max(1.0, rms)
+    active = [x for x in s if abs(x) > 50]
+    if len(active) < 8:
+        return False
+    active_cross = sum(1 for i in range(1, len(active)) if (active[i - 1] < 0 <= active[i]) or (active[i - 1] >= 0 > active[i]))
+    active_zcr = active_cross / (len(active) - 1)
+    # Sharp keyboard clicks / desk knocks have high crest factor + extreme ZCR across active samples.
+    if active_zcr > 0.55 and crest > 4.0:
+        return False
+    return True
+
+
+def _default_silero_path() -> Path | None:
+    env = os.environ.get("THEZERO_SILERO_VAD_PATH", "").strip()
+    if env:
+        p = Path(env).expanduser()
+        return p if p.is_file() else None
+    candidate = Path.home() / ".thezero" / "models" / "silero_vad.onnx"
+    return candidate if candidate.is_file() else None
+
+
+class SileroVAD:
+    """Optional local Silero ONNX voice activity detector (16 kHz PCM16, no runtime downloads)."""
+
+    def __init__(self, model_path: str | Path | None = None, *, threshold: float = 0.45) -> None:
+        self.threshold = threshold
+        self._sess = None
+        self._np = None
+        self._state = None
+        self._sr = None
+        self._buf = bytearray()
+        path = Path(model_path) if model_path else _default_silero_path()
+        if path is None or not path.is_file():
+            return
+        try:
+            import numpy as np
+            import onnxruntime as ort
+
+            opts = ort.SessionOptions()
+            opts.intra_op_num_threads = 1
+            opts.inter_op_num_threads = 1
+            self._sess = ort.InferenceSession(str(path), sess_options=opts, providers=["CPUExecutionProvider"])
+            self._np = np
+            self.reset()
+        except Exception:
+            self._sess = None
+            self._np = None
+
+    @property
+    def available(self) -> bool:
+        return self._sess is not None
+
+    def reset(self) -> None:
+        if self._np is None:
+            return
+        self._state = self._np.zeros((2, 1, 128), dtype=self._np.float32)
+        self._sr = self._np.array(16000, dtype=self._np.int64)
+        self._buf.clear()
+
+    def speech_prob(self, pcm: bytes, rate: int = 16000) -> float | None:
+        """Return Silero speech probability (0..1) for 16 kHz PCM16, or None if unavailable."""
+        if self._sess is None or self._np is None or rate != 16000:
+            return None
+        self._buf.extend(pcm[: len(pcm) // 2 * 2])
+        win_bytes = 512 * 2
+        if len(self._buf) < win_bytes:
+            return None
+        prob = None
+        while len(self._buf) >= win_bytes:
+            chunk = bytes(self._buf[:win_bytes])
+            del self._buf[:win_bytes]
+            audio = self._np.frombuffer(chunk, dtype=self._np.int16).astype(self._np.float32) / 32768.0
+            inp = audio.reshape(1, 512)
+            try:
+                out, state = self._sess.run(None, {"input": inp, "state": self._state, "sr": self._sr})
+                self._state = state
+                prob = float(out[0][0])
+            except Exception:
+                return None
+        return prob
 
 
 @dataclass
@@ -49,6 +152,11 @@ class EnergyVAD:
     noise_steady_db: float = 6.0  # and within this range of levels the whole time
     max_utterance_s: float = 20.0
     noise_db: float = -60.0
+    acoustic_filter: bool = False
+    playback_active: Callable[[], bool] | None = None
+    playback_duck_db: float = 10.0
+    playback_dbfs: Callable[[], float] | None = None
+    neural_vad: SileroVAD | None = None
     _voiced_samples: int = 0
     _silent_samples: int = 0
     _steady_samples: int = 0  # how long the sound has been steady and quiet
@@ -64,6 +172,23 @@ class EnergyVAD:
     def _t(self) -> float:
         return self._total_samples / self.rate
 
+    def _is_voiced(self, pcm: bytes, db: float, ducking: bool) -> bool:
+        boost = self.playback_duck_db if ducking else 0.0
+        threshold = max(self.min_db + boost, self.noise_db + self.margin_db + boost)
+        if ducking and self.playback_dbfs is not None:
+            out_db = self.playback_dbfs()
+            if out_db > -55.0:
+                threshold = max(threshold, out_db + 4.0)
+        if db <= threshold:
+            return False
+        if self.acoustic_filter and not is_speech_like(pcm):
+            return False
+        if self.neural_vad is not None and self.neural_vad.available:
+            p = self.neural_vad.speech_prob(pcm, self.rate)
+            if p is not None and p < self.neural_vad.threshold:
+                return False
+        return True
+
     def feed(self, pcm: bytes, *, emit_speech: bool = True) -> list[VADEvent]:
         """Process every sample. Callers can skip the growing speech snapshot between partials."""
         # Count PCM16 samples so fractional milliseconds survive across chunks.
@@ -72,8 +197,9 @@ class EnergyVAD:
         samples = len(pcm) // 2
         self._total_samples += samples
         db = rms_dbfs(pcm)
-        voiced = db > max(self.min_db, self.noise_db + self.margin_db)
-        if not voiced and not self._active:
+        ducking = bool(self.playback_active is not None and self.playback_active())
+        voiced = self._is_voiced(pcm, db, ducking)
+        if not voiced and not self._active and not ducking:
             self.noise_db = 0.95 * self.noise_db + 0.05 * db
         out: list[VADEvent] = []
         if not self._active:
@@ -110,6 +236,8 @@ class EnergyVAD:
             self._peak_db = -120.0
             self._buf = bytearray()
             self._pre = []
+            if self.neural_vad is not None:
+                self.neural_vad.reset()
         return out
 
     def utterance(self) -> bytes:

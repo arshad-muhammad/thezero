@@ -20,7 +20,9 @@ from typing import Callable, TextIO, Protocol
 from ..act.events import HeldState, OSEvent
 from ..act.executor import ExecResult
 from ..act.focus import FrontApp, bring_to_front
+from ..act.ledger import ActionLedger
 from ..act.mapping import Mapping
+from ..capture.scene import SceneTracker, verify_action_effect
 from ..clock import ActionTiming, SessionClock
 from .. import draw
 from ..commands import (
@@ -313,6 +315,9 @@ class Brain:
         app_notes=None,
         front_app: FrontApp | None = None,
         frames_held: Callable[[], tuple[str, float] | None] | None = None,
+        scene: SceneTracker | None = None,
+        ledger: ActionLedger | None = None,
+        task_context: Any = None,
     ):
         self.provider = provider
         # (reason, brain time the hold was reported) while the client holds
@@ -365,6 +370,9 @@ class Brain:
         self.clock = clock
         self.telemetry = telemetry
         self.tasks = tasks or TaskStore()
+        self.scene = scene or SceneTracker()
+        self.ledger = ledger or ActionLedger()
+        self.task_context = task_context
         self.note_task_id: int | None = None  # the CLI shares its database with other processes
         self.killswitch = killswitch or executor.killswitch
         self.cfg = config or BrainConfig()
@@ -381,6 +389,9 @@ class Brain:
         self.timings: list[ActionTiming] = []
         self.extra_images: list[Frame] = []
         self.interrupted = asyncio.Event()
+        self._resumed = asyncio.Event()
+        self._resumed.set()
+        self._steer_requested = False
         # A terminal confirmation is open, and when the last one opened and
         # closed (time.monotonic): see ANSWER_KEY and _answers_prompt.
         self._answering = False
@@ -451,6 +462,36 @@ class Brain:
         # reads the same time as the close on a 15.6 ms Windows clock). Any
         # other key at or after the close is a takeover.
         return at < self._answered_t or (keycode in RETURN_KEYCODES and at - self._answered_t < ANSWER_GRACE_S)
+
+    def pause(self) -> None:
+        """Pause before the next turn or command without discarding task progress."""
+        self._resumed.clear()
+        self._log("task_paused")
+
+    def resume(self) -> None:
+        """Resume a paused task from its preserved progress."""
+        self._resumed.set()
+        self._log("task_resumed")
+
+    def steer(self, instruction: str) -> None:
+        """Redirect an active task mid-flight while preserving completed steps and TaskStore notes."""
+        clean = (instruction or "").strip()
+        if not clean:
+            return
+        self.transcript.append(clean)
+        if active := self.tasks.active():
+            self.tasks.note(active.id, f"steered: {clean[:120]}")
+        if self.task_context is not None:
+            self.task_context.steer(clean)
+        self.feedback.append(
+            f"User redirected mid-task: {clean!r}. Adapt from the current screen without repeating completed steps."
+        )
+        self._repeat_streak = 0
+        self._prev_actions = []
+        self._steer_requested = True
+        self._resumed.set()
+        self.interrupted.set()
+        self._log("task_steered", instruction=clean[:200])
 
     def interrupt(self, reason: str = "user input", keycode: int | None = None, at: float | None = None) -> None:
         """Called from the input monitor (on the loop) when the user takes
@@ -1205,6 +1246,27 @@ class Brain:
             self._log("repeat_skipped", line=cmd.raw)
             self._finish_timing(timing)
             return
+        if not self.cfg.dry_run and not self.cfg.app_client and cmd.verb in MUTATING:
+            cur_scene = self.scene.last or self.scene.observe(frame, refresh_uia=False).current
+            dup, _prev_rec, dup_reason = self.ledger.is_duplicate(cmd, scene=cur_scene)
+            if dup:
+                self._not_run(cmd)
+                if assessment is not None:
+                    assessment.cancel()
+                await self.gate.finalize(cmd, Verdict("deny", f"duplicate action: {dup_reason}"))
+                rec = self.ledger.begin(cmd, scene=cur_scene)
+                self.ledger.mark_skipped_duplicate(rec, dup_reason)
+                timing.dispatched_t = self.clock.now()
+                timing.extra["verdict"] = "deny"
+                timing.extra["duplicate_skipped"] = True
+                self.confirmed.append(f"{cmd.as_written} (skipped: {dup_reason})")
+                self.feedback.append(
+                    f"Skipped duplicate {cmd.as_written}: {dup_reason}. Continue with the next step."
+                )
+                self.print(f"  SKIPPED duplicate {cmd.raw}: {dup_reason}")
+                self._log("duplicate_skipped", line=cmd.raw, reason=dup_reason)
+                self._finish_timing(timing)
+                return
         self._showed = True
         if cmd.verb == "inspect":
             self._inspected = True
@@ -1288,6 +1350,13 @@ class Brain:
         refocus_error = refocus_error or await self._still_in_front(cmd)
         changes0 = getattr(self.ring, "changes", None)  # counted, not timed: see _settle
         seq0 = getattr(self.ring, "seq", None)
+        before_snap = (
+            self.scene.observe(frame, refresh_uia=False).current
+            if (not self.cfg.dry_run and cmd.verb in MUTATING)
+            else None
+        )
+        ledger_rec = self.ledger.begin(cmd, scene=before_snap) if cmd.verb in MUTATING else None
+        exec_t0 = time.perf_counter()
         if refocus_error:
             res = ExecResult(cmd, error=refocus_error)
         else:
@@ -1328,7 +1397,17 @@ class Brain:
                 if res.error == STOPPED_BEFORE_SEND:
                     self._skip_stopped(cmd, timing, held)
                     return
+        exec_ms = (time.perf_counter() - exec_t0) * 1000.0
         timing.dispatched_t = res.posted_t if res.posted_t is not None else self.clock.now()
+        if ledger_rec is not None:
+            self.ledger.mark_executed(
+                ledger_rec,
+                result=res.opened_app or "ok",
+                exec_ms=exec_ms,
+                error=res.error,
+            )
+            timing.extra["ledger_id"] = ledger_rec.action_id
+            timing.extra["exec_ms"] = round(exec_ms, 2)
         if moves_focus(cmd):
             self._note_focus_moved()
         if res.error is None:
@@ -1350,6 +1429,58 @@ class Brain:
         status = "ok" if res.error is None else f"error: {res.error}"
         if self.cfg.dry_run and res.events:
             status = "ok, simulated"
+        if (
+            not self.cfg.dry_run
+            and not self.cfg.app_client
+            and res.error is None
+            and ledger_rec is not None
+            and before_snap is not None
+        ):
+            ver_t0 = time.perf_counter()
+            if cmd.verb in {"open", "click", "double", "el_press", "press"}:
+                await self.ring.wait_change_after(
+                    timing.dispatched_t, min(0.35, self.cfg.app_response_timeout_s), client_t=res.posted_client_t
+                )
+            after_frame = self.ring.newest() or frame
+            after_snap = self.scene.observe(
+                after_frame,
+                refresh_uia=(cmd.verb in {"open", "click", "double", "el_press", "press"}),
+            ).current
+            verified, v_reason = verify_action_effect(
+                before_snap,
+                after_snap,
+                cmd,
+                ring_changes_before=changes0 or 0,
+                ring_changes_after=getattr(self.ring, "changes", 0) or 0,
+                before_frame=frame,
+                after_frame=after_frame,
+            )
+            ver_ms = (time.perf_counter() - ver_t0) * 1000.0
+            self.ledger.mark_verified(
+                ledger_rec,
+                passed=verified,
+                detail=v_reason,
+                verify_ms=ver_ms,
+                diagnosis="" if verified else v_reason,
+                after_scene=after_snap,
+            )
+            if self.task_context is not None:
+                self.task_context.update_scene(after_snap)
+                if verified:
+                    self.task_context.record_step(
+                        cmd.as_written,
+                        result=v_reason,
+                        location=after_snap.current_path or after_snap.window_title,
+                    )
+                else:
+                    self.task_context.record_error(f"{cmd.as_written}: {v_reason}")
+            timing.extra["verified"] = verified
+            timing.extra["verify_ms"] = round(ver_ms, 2)
+            if not verified:
+                self.feedback.append(
+                    f"Post-action check for {cmd.as_written} found no expected effect ({v_reason}). "
+                    "Inspect the updated screen and try a more reliable method."
+                )
         if verdict.action == "confirm":
             status += ", would ask user" if self.cfg.dry_run else ""
         self.confirmed.append(f"{cmd.as_written} ({status})")
@@ -1588,6 +1719,12 @@ class Brain:
             )
         cursor_px = self._cursor_px(frame)
         a = self.tasks.get(self.note_task_id) if self.note_task_id is not None else self.tasks.active()
+        extra_hints = list(self.hints)
+        if not self.cfg.dry_run:
+            if self.task_context is not None and (ctx_sum := self.task_context.summary()):
+                extra_hints.append(f"Task context:\n{ctx_sum}")
+            if self.ledger.records and (led_sum := self.ledger.recent_summary(5)):
+                extra_hints.append(f"Action ledger (recent):\n{led_sum}")
         parts = dict(
             task=self.task,
             frame=frame,
@@ -1600,7 +1737,7 @@ class Brain:
             notes=self.tasks.notes(a.id) if a and a.status != "done" else [],  # notes(None) includes every task
             transcript=self.transcript,
             cursor_px=cursor_px,
-            hints=self.hints,
+            hints=extra_hints,
             dry_run=self.cfg.dry_run,
             space=self.space,
             elements=table.lines(self.space) if table else None,
@@ -1653,6 +1790,8 @@ class Brain:
                 if item is None:
                     return
                 cmd, timing, assessment, plan = item
+                while not self._resumed.is_set() and not self.killswitch.stopped and not self.interrupted.is_set():
+                    await asyncio.sleep(0.1)
                 if self._hold is not None:
                     await self._hold.wait()  # an overlapped step_done may still end the task
                 await self._dispatch(cmd, timing, frame, assessment, plan)
@@ -2119,16 +2258,22 @@ class Brain:
             if self.clock.now() - start > self.cfg.max_seconds:
                 result.status = "timeout"
                 break
+            while not self._resumed.is_set() and not self.killswitch.stopped:
+                await asyncio.sleep(0.1)
             if self.interrupted.is_set():
                 await self._let_go_before_exit("interrupted")
                 released = self.executor.release_all()
                 if released:
                     self.print(f"released held input: {' '.join(e.describe() for e in released)}")
-                self.print("interrupted: waiting for the user to be idle for 1.5 s")
-                while self.user_idle and self.user_idle() < 1.5 and not self.killswitch.stopped:
-                    await asyncio.sleep(0.1)
-                self.interrupted.clear()
-                self.feedback.append("The user interrupted; re-check the screen before acting.")
+                if self._steer_requested:
+                    self._steer_requested = False
+                    self.interrupted.clear()
+                else:
+                    self.print("interrupted: waiting for the user to be idle for 1.5 s")
+                    while self.user_idle and self.user_idle() < 1.5 and not self.killswitch.stopped:
+                        await asyncio.sleep(0.1)
+                    self.interrupted.clear()
+                    self.feedback.append("The user interrupted; re-check the screen before acting.")
             if (why := await self._wait_frames()) is not None:
                 result.status, result.error = "error", f"the app stopped sending the screen: {why}"
                 self.print(f"stopped: {result.error}")
@@ -2139,6 +2284,7 @@ class Brain:
                 self._turn_mutated
                 and not self._refused_turn  # let the planner act on the refusal before judging completion
                 and not self._stroke_capped  # a drawing cut at the stroke limit is not finished
+                and not self._steer_requested
                 and self.cfg.early_done_threshold is not None
                 and self.decider is not None
                 and not self.cfg.dry_run

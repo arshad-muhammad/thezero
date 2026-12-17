@@ -71,6 +71,9 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "provider": "gemini:gemini-3.1-flash-lite",
     "decider": "local",
     "stt": "gemini:gemini-3.1-flash-lite",
+    "live_provider": "gemini-live:gemini-4-live",
+    "companion_mode": "standard",  # "standard" (turn-based Brain) | "live" (Skydive-style LiveAgent)
+    "windows_client": "auto",  # "auto" | "python" | "rust"
     "mode": "live",
     "confirmations": False,
     "account_email": "",

@@ -270,6 +270,7 @@ class LiveAgent:
         self.last_act_t: float | None = None
         self.agent_text = ""
         self.user_text = ""
+        self._last_scene = ""
         self.closed = False
 
     # ---------------------------------------------------------------- lifecycle
@@ -349,23 +350,65 @@ class LiveAgent:
                 await asyncio.sleep(min(wait, 0.1))
             f = ring.newest()
             last_seq = f.seq
-            try:
-                with Image.open(BytesIO(f.jpeg)) as im:
-                    img = im.convert("RGB")
-            except Exception:
+            prepared = await asyncio.to_thread(self._prepare_frame, f, prev)
+            if prepared is None:
                 continue
-            frac, box = diff_box(prev, img)
+            img, box, send, note, is_crop = prepared
             if box is None:
                 self.metrics.frames_skipped += 1
                 continue
-            send, note = f, ""
-            if self.backend.prefers_crops and prev is not None and frac < self.crop_below:
-                send, note = self._crop(f, img, box)
+            scene_fn = getattr(self.s, "scene_summary", None)
+            if callable(scene_fn):
+                try:
+                    scene = await asyncio.to_thread(scene_fn, f)
+                except Exception:
+                    scene = ""
+                if isinstance(scene, str) and scene and scene != self._last_scene:
+                    note = f"[Scene: {scene}]" + (f" {note}" if note else "")
+                    self._last_scene = scene
+            if is_crop:
                 self.metrics.crops_sent += 1
             if await self.backend.send_frame(send, note):
                 self.metrics.frames_sent += 1
                 last_sent = time.monotonic()
                 prev = img
+
+    async def try_instant(self, text: str, *, platform: str | None = None, app: str | None = None) -> bool:
+        """Execute deterministic desktop shortcuts locally without a cloud turn when matched."""
+        from .. import instant as inst_mod
+
+        frame = self.s.ring.newest()
+        w, h = (frame.width, frame.height) if frame is not None else (1920, 1080)
+        matched = inst_mod.match(text, platform=platform, app=app)
+        if matched is None:
+            return False
+        try:
+            lines = inst_mod.plan(matched, w, h)
+        except inst_mod.InstantError:
+            return False
+        async with self.act_lock:
+            with self.s.live_turn() as held:
+                if not held:
+                    return False
+                out = await self.s.live_act(lines)
+                return bool(out) and not any(act_failed(o) for o in out)
+
+    def _prepare_frame(
+        self, f: Frame, prev: Image.Image | None
+    ) -> tuple[Image.Image, tuple[int, int, int, int] | None, Frame, str, bool] | None:
+        try:
+            with Image.open(BytesIO(f.jpeg)) as im:
+                img = im.convert("RGB")
+        except Exception:
+            return None
+        frac, box = diff_box(prev, img)
+        if box is None:
+            return img, None, f, "", False
+        send, note, is_crop = f, "", False
+        if self.backend.prefers_crops and prev is not None and frac < self.crop_below:
+            send, note = self._crop(f, img, box)
+            is_crop = True
+        return img, box, send, note, is_crop
 
     def _crop(self, f: Frame, img: Image.Image, box) -> tuple[Frame, str]:
         x0, y0, x1, y1 = box

@@ -60,6 +60,7 @@ class GeminiLiveBackend:
         api_key: str | None,
         base_url: str = DEFAULT_BASE_URL,
         silence_ms: int | None = 300,
+        speak: bool = False,
         proactive_video: bool = False,
         thinking_level: str | None = None,
         media_resolution: str | None = "MEDIA_RESOLUTION_LOW",
@@ -70,6 +71,7 @@ class GeminiLiveBackend:
         self.name = f"gemini-live:{self.model}"
         self._key = api_key
         self.base_url = base_url
+        self.speak = speak
         self.config = LiveSessionConfig(
             input_audio_transcription=True,
             silence_duration_ms=silence_ms,
@@ -115,6 +117,10 @@ class GeminiLiveBackend:
 
     async def send_text(self, text: str) -> None:
         await self.session.send_text(text)
+
+    async def cancel(self) -> None:
+        if self.session is not None:
+            await self.session.cancel()
 
     async def send_tool_result(self, call_id: str, name: str, result: dict) -> None:
         await self.session.send_tool_response([{"id": call_id, "name": name, "response": result}])

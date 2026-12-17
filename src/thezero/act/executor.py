@@ -16,6 +16,7 @@ from .events import HeldState, OSEvent, plan_events, release_all
 from .mapping import Mapping
 
 INPUT_VERBS = {"move", "click", "double", "drag", "scroll", "type", "press", "hold", "release", "wait"}
+WINDOWS_TYPE_GAP_S = 0.012
 
 
 @dataclass
@@ -47,7 +48,29 @@ class Executor:
     async def execute(self, cmd: Command, frame: Frame | None) -> ExecResult:
         res = ExecResult(cmd)
         if cmd.verb in ELEMENT_VERBS:
-            # Only a client that sent the element table can act on its ids.
+            el = cmd.args.get("element")
+            if isinstance(el, dict) and all(k in el for k in ("x", "y", "w", "h")) and frame is not None:
+                cx = int(el["x"] + el["w"] // 2)
+                cy = int(el["y"] + el["h"] // 2)
+                mapping = Mapping.for_frame(frame)
+                is_win_live = self.live and getattr(self.backend, "name", "") == "sendinput"
+                chunk = 1 if is_win_live else 20
+                click_cmd = Command("click", {"x": cx, "y": cy, "button": "left", "count": 1}, f"click {cx} {cy}", cmd.index)
+                res.events = plan_events(click_cmd, mapping, deepcopy(self.held), type_chunk=chunk)
+                if cmd.verb == "el_type":
+                    type_cmd = Command("type", {"text": cmd.args.get("text", "")}, f'type "{cmd.args.get("text", "")}"', cmd.index)
+                    res.events.extend(plan_events(type_cmd, mapping, deepcopy(self.held), type_chunk=chunk))
+                try:
+                    await self._post_events(res)
+                except BaseException:
+                    self.release_all()
+                    raise
+                if res.error:
+                    self.release_all()
+                res.posted_t = self.clock.now()
+                res.injected = self.live and res.error is None
+                return res
+            # Only a client that sent the element table can act on its ids without bounds.
             res.error = "element commands need a client with an element table"
             return res
         if cmd.verb == "open" and self.live:
@@ -73,7 +96,9 @@ class Executor:
             return res
         try:
             mapping = Mapping.for_frame(frame) if frame is not None else None
-            res.events = plan_events(cmd, mapping, deepcopy(self.held))
+            is_win_live = self.live and getattr(self.backend, "name", "") == "sendinput"
+            chunk = 1 if is_win_live else 20
+            res.events = plan_events(cmd, mapping, deepcopy(self.held), type_chunk=chunk)
         except Exception as exc:
             res.error = str(exc)
             return res
@@ -108,9 +133,12 @@ class Executor:
             self.backend.post(ev)
             posted = index
             if self.live and ev.kind == "unicode":
-                # Backends pace each chunk synchronously. Let queued stops run
-                # before the next chunk or a following command such as Enter.
-                await asyncio.sleep(0)
+                # Windows SendInput drops/repeats bursts in apps like Notepad: pace 1 char at a time
+                # and yield to queued stops/user-takeover checks between characters.
+                if getattr(self.backend, "name", "") == "sendinput" and index < len(res.events):
+                    await asyncio.sleep(WINDOWS_TYPE_GAP_S)
+                else:
+                    await asyncio.sleep(0)
                 if self.killswitch.stopped:
                     res.error = "stopped by kill switch"
                     break

@@ -37,9 +37,12 @@ export default function DashboardPage() {
   const [apiKey, setApiKey] = useState("");
   const [stt, setStt] = useState("gemini:gemini-3.1-flash-lite");
   const [mode, setMode] = useState<"live" | "dry-run">("live");
+  const [companionMode, setCompanionMode] = useState<"standard" | "live">("standard");
+  const [liveProvider, setLiveProvider] = useState("gemini-live:gemini-4-live");
 
   const [pingStatus, setPingStatus] = useState<{ ok: boolean; text: string } | null>(null);
   const [desktopOnline, setDesktopOnline] = useState(false);
+  const [liveStatus, setLiveStatus] = useState<{ state: string; detail: string; partial?: string; answer?: string } | null>(null);
   const [syncMessage, setSyncMessage] = useState("");
 
   useEffect(() => {
@@ -60,24 +63,81 @@ export default function DashboardPage() {
       const r = await fetch("http://127.0.0.1:8768/api/status", {
         signal: AbortSignal.timeout(1500),
       });
-      setDesktopOnline(r.ok);
+      if (r.ok) {
+        const data = await r.json();
+        setDesktopOnline(true);
+        if (data.snapshot && data.snapshot.state) {
+          setLiveStatus(data.snapshot);
+        }
+      } else {
+        setDesktopOnline(false);
+      }
     } catch {
       setDesktopOnline(false);
     }
   }
 
   useEffect(() => {
-    checkDesktop();
-    const id = setInterval(checkDesktop, 4000);
-    return () => clearInterval(id);
+    let active = true;
+    const poll = async () => {
+      try {
+        const r = await fetch("http://127.0.0.1:8768/api/status", {
+          signal: AbortSignal.timeout(1500),
+        });
+        if (!active) return;
+        if (r.ok) {
+          const data = await r.json();
+          setDesktopOnline(true);
+          if (data.snapshot && data.snapshot.state) {
+            setLiveStatus(data.snapshot);
+          }
+        } else {
+          setDesktopOnline(false);
+        }
+      } catch {
+        if (active) setDesktopOnline(false);
+      }
+    };
+    const timer = setTimeout(poll, 0);
+    const id = setInterval(poll, 4000);
+    return () => {
+      active = false;
+      clearTimeout(timer);
+      clearInterval(id);
+    };
   }, []);
+
+  useEffect(() => {
+    if (!desktopOnline) return;
+    const es = new EventSource("http://127.0.0.1:8768/api/events");
+    es.onmessage = (msg) => {
+      try {
+        const ev = JSON.parse(msg.data);
+        setLiveStatus((prev) => ({
+          state: ev.state || prev?.state || "idle",
+          detail: ev.detail || prev?.detail || "",
+          partial: ev.type === "partial" ? ev.text : ev.partial ?? prev?.partial,
+          answer: ev.type === "answer" ? ev.text : ev.answer ?? prev?.answer,
+        }));
+      } catch {
+        // Ignore malformed SSE event frames
+      }
+    };
+    return () => es.close();
+  }, [desktopOnline]);
 
   function onVendorChange(nextVendor: string) {
     setVendor(nextVendor);
     const found = PROVIDERS.find((p) => p.id === nextVendor);
     if (found) setModel(found.defaultModel);
-    if (nextVendor === "gemini") setStt("gemini:gemini-3.1-flash-lite");
-    if (nextVendor === "openai") setStt("openai:gpt-4o-mini-transcribe");
+    if (nextVendor === "gemini") {
+      setStt("gemini:gemini-3.1-flash-lite");
+      setLiveProvider("gemini-live:gemini-4-live");
+    }
+    if (nextVendor === "openai") {
+      setStt("openai:gpt-4o-mini-transcribe");
+      setLiveProvider("openai-realtime:gpt-realtime-2.1");
+    }
   }
 
   async function testKey() {
@@ -103,6 +163,9 @@ export default function DashboardPage() {
           api_key: apiKey,
           stt,
           mode,
+          companion_mode: companionMode,
+          live_provider: liveProvider,
+          start_active: true,
           decider: "local",
           account_email: user?.email || "",
         }),
@@ -304,6 +367,47 @@ export default function DashboardPage() {
               </select>
             </div>
           </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5 pt-1">
+            <div>
+              <label className="block text-[12px] font-semibold text-slate-600 mb-1">
+                Companion Mode
+              </label>
+              <select
+                value={companionMode}
+                onChange={(e) => setCompanionMode(e.target.value as "standard" | "live")}
+                className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-[13px]"
+              >
+                <option value="standard">Standard (Local instant + Vision Brain)</option>
+                <option value="live">Live Companion (Realtime audio + vision)</option>
+              </select>
+            </div>
+            <div>
+              <label className="block text-[12px] font-semibold text-slate-600 mb-1">
+                Live Companion Model
+              </label>
+              <input
+                value={liveProvider}
+                onChange={(e) => setLiveProvider(e.target.value)}
+                className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-[13px]"
+              />
+            </div>
+          </div>
+
+          {desktopOnline && liveStatus && (
+            <div className="rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-[12px] text-slate-700 space-y-1">
+              <div className="flex items-center justify-between font-semibold">
+                <span className="text-[#0B1221]">Live State: {liveStatus.state}</span>
+                <span className="text-slate-500">{liveStatus.detail}</span>
+              </div>
+              {liveStatus.partial && (
+                <div className="italic text-blue-800">&ldquo;{liveStatus.partial}&rdquo;</div>
+              )}
+              {liveStatus.answer && (
+                <div className="text-slate-800">{liveStatus.answer}</div>
+              )}
+            </div>
+          )}
 
           <div className="pt-2 flex flex-wrap items-center gap-3">
             <button

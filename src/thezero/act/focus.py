@@ -141,5 +141,99 @@ def bring_to_front(
     return None
 
 
+class WindowsFrontApp:
+    """Windows foreground window reader & activator matching the `FrontApp` protocol."""
+
+    def _user32(self):
+        import ctypes
+
+        return ctypes.WinDLL("user32", use_last_error=True)
+
+    def front_pid(self) -> int | None:
+        if sys.platform != "win32":
+            return None
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            user32 = self._user32()
+            hwnd = int(user32.GetForegroundWindow() or 0)
+            if not hwnd:
+                return None
+            pid = wintypes.DWORD(0)
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            return int(pid.value) or None
+        except Exception:
+            return None
+
+    def activate(self, pid: int) -> bool:
+        if sys.platform != "win32" or not pid:
+            return False
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            user32 = self._user32()
+            found: list[int] = []
+            WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+            def cb(hwnd, _lp):
+                if not user32.IsWindowVisible(hwnd):
+                    return True
+                win_pid = wintypes.DWORD(0)
+                user32.GetWindowThreadProcessId(hwnd, ctypes.byref(win_pid))
+                if int(win_pid.value) == pid:
+                    found.append(int(hwnd))
+                    return False
+                return True
+
+            user32.EnumWindows(WNDENUMPROC(cb), 0)
+            if not found:
+                return False
+            hwnd = found[0]
+            if user32.IsIconic(hwnd):
+                user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+            return bool(user32.SetForegroundWindow(hwnd))
+        except Exception:
+            return False
+
+    def bundle_id(self, pid: int) -> str | None:
+        if sys.platform != "win32" or not pid:
+            return None
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            h = kernel32.OpenProcess(0x1000, False, int(pid))  # PROCESS_QUERY_LIMITED_INFORMATION
+            if not h:
+                return None
+            try:
+                buf = ctypes.create_unicode_buffer(512)
+                sz = wintypes.DWORD(len(buf))
+                if kernel32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(sz)):
+                    return buf.value
+            finally:
+                kernel32.CloseHandle(h)
+        except Exception:
+            pass
+        return None
+
+    def app_name(self, pid: int) -> str | None:
+        path = self.bundle_id(pid)
+        if not path:
+            return None
+        from pathlib import Path
+
+        return Path(path).name[:60]
+
+    def open_app(self, pid: int) -> bool:
+        return self.activate(pid)
+
+
 def make_front_app() -> FrontApp | None:
     return MacFrontApp() if sys.platform == "darwin" else None
+
+
+def make_windows_front_app() -> FrontApp | None:
+    return WindowsFrontApp() if sys.platform == "win32" else None

@@ -12,11 +12,12 @@ from ctypes import wintypes
 from dataclasses import dataclass, field
 from typing import AsyncIterator, Awaitable, Callable
 
+from .early import EarlyTranscriber
 from .hybrid_stt import HybridSTT, TranscriptStabilizer, looks_incomplete
 from .intent import ConversationMemory, VoiceIntent, classify_utterance, strip_wake_word
 from .sources import CHUNK_MS
 from .tts import InterruptibleSpeaker
-from .vad import EnergyVAD, VADEvent, rms_dbfs
+from .vad import EnergyVAD, SileroVAD, VADEvent, rms_dbfs
 
 
 def mic_amplitude(pcm: bytes) -> float:
@@ -31,15 +32,28 @@ def mic_amplitude(pcm: bytes) -> float:
 
 @dataclass
 class ConversationVAD:
-    """EnergyVAD wrapper with adaptive pause extension for incomplete phrases."""
+    """Energy + optional neural/acoustic VAD wrapper with adaptive pause extension and playback ducking."""
 
     rate: int = 16000
     base_hangover_ms: int = 420
     extended_hangover_ms: int = 1100
+    acoustic_filter: bool = True
+    playback_active: Callable[[], bool] | None = None
+    playback_duck_db: float = 10.0
+    playback_dbfs: Callable[[], float] | None = None
+    neural_vad: SileroVAD | None = None
     vad: EnergyVAD = field(init=False)
 
     def __post_init__(self) -> None:
-        self.vad = EnergyVAD(rate=self.rate, hangover_ms=self.base_hangover_ms)
+        self.vad = EnergyVAD(
+            rate=self.rate,
+            hangover_ms=self.base_hangover_ms,
+            acoustic_filter=self.acoustic_filter,
+            playback_active=self.playback_active,
+            playback_duck_db=self.playback_duck_db,
+            playback_dbfs=self.playback_dbfs,
+            neural_vad=self.neural_vad,
+        )
 
     def set_incomplete_hint(self, incomplete: bool) -> None:
         self.vad.hangover_ms = self.extended_hangover_ms if incomplete else self.base_hangover_ms
@@ -120,9 +134,10 @@ async def resilient_mic_chunks(
                 idle_wait = 0.0
                 while not stop_event.is_set():
                     try:
-                        chunk = await asyncio.wait_for(q.get(), timeout=0.35)
+                        async with asyncio.timeout(0.35):
+                            chunk = await q.get()
                         idle_wait = 0.0
-                    except asyncio.TimeoutError:
+                    except TimeoutError:
                         idle_wait += 0.35
                         if idle_wait < 2.0:
                             continue
@@ -281,7 +296,11 @@ class ContinuousVoiceController:
     partial_every_s: float = 1.0
     active_idle_timeout_s: float = 60.0
     wake_word_enabled: bool = True
+    wake_spot_every_s: float = 0.0
     start_active: bool = False
+    early_enabled: bool = False
+    playback_active: Callable[[], bool] | None = None
+    playback_dbfs: Callable[[], float] | None = None
     platform: str | None = None
     active_app: Callable[[], str | None] | None = None
     on_state: Callable[[str, str], None] | None = None
@@ -344,14 +363,26 @@ class ContinuousVoiceController:
 
     async def run(self, chunks: AsyncIterator[tuple[bytes, int]]) -> None:
         vad: ConversationVAD | None = None
+        early: EarlyTranscriber | None = None
         last_partial_t = 0.0
+        last_wake_t = 0.0
+        woke_mid_utterance = False
         accept_partials = False
         in_speech = False
+        utterance_q: asyncio.Queue[tuple[bytes, int, EarlyTranscriber | None, bool] | None] = asyncio.Queue()
+        pending_wake: asyncio.Task | None = None
 
         if self.mode == "active":
             self._emit_state("listening", "Active listening · speak naturally")
         else:
             self._emit_state("ambient", "Ambient listening · say 'TheZero' or press hotkey")
+
+        class _ActiveEarlyAdapter:
+            def __init__(self, hybrid: HybridSTT) -> None:
+                self._hybrid = hybrid
+
+            async def transcribe(self, pcm: bytes, rate: int) -> str:
+                return (await self._hybrid.transcribe(pcm, rate, allow_cloud=True)).text
 
         async def run_partial(pcm: bytes, rate: int) -> None:
             if not accept_partials or self.mode != "active":
@@ -371,8 +402,27 @@ class ContinuousVoiceController:
                 if vad is not None:
                     vad.set_incomplete_hint(looks_incomplete(res.text))
 
-        async def handle_utterance(pcm: bytes, rate: int) -> None:
-            nonlocal accept_partials
+        async def spot_wake(pcm: bytes, rate: int) -> None:
+            nonlocal woke_mid_utterance, accept_partials
+            if self.mode != "ambient" or not self.wake_word_enabled or woke_mid_utterance:
+                return
+            try:
+                res = await self.hybrid_stt.transcribe(pcm, rate, allow_cloud=False)
+            except Exception:
+                return
+            if self.mode != "ambient" or woke_mid_utterance or not res.text:
+                return
+            _rem, woke = strip_wake_word(res.text)
+            if woke:
+                woke_mid_utterance = True
+                accept_partials = True
+                self._emit_state("wake_detected", "Wake word detected!")
+                self.activate("Active listening · speak naturally")
+
+        async def handle_utterance(
+            pcm: bytes, rate: int, early_tx: EarlyTranscriber | None = None, mid_woke: bool = False
+        ) -> None:
+            nonlocal accept_partials, woke_mid_utterance
             accept_partials = False
             if self._pending_partial is not None:
                 if not self._pending_partial.done():
@@ -381,10 +431,14 @@ class ContinuousVoiceController:
                 self._pending_partial = None
 
             if self.mode == "paused":
+                if early_tx is not None:
+                    early_tx.reset()
                 return
 
             # Privacy gate: in ambient mode, NEVER transmit audio to cloud.
-            if self.mode == "ambient":
+            if self.mode == "ambient" and not mid_woke:
+                if early_tx is not None:
+                    early_tx.reset()
                 if not self.wake_word_enabled:
                     return
                 res = await self.hybrid_stt.transcribe(pcm, rate, allow_cloud=False)
@@ -401,20 +455,32 @@ class ContinuousVoiceController:
                 if not text:
                     return
             else:
-                self._emit_state("transcribing", "Transcribing...")
-                try:
-                    res = await self.hybrid_stt.transcribe(pcm, rate, allow_cloud=True)
-                except Exception as exc:
-                    self._emit_state("error", f"STT unavailable ({type(exc).__name__}); still listening")
-                    await asyncio.sleep(0.1)
-                    if self.mode == "active":
-                        self._emit_state("listening", "Active listening · try again")
-                    return
-                if res.warning:
-                    self._emit_state("recovering", res.warning)
-                elif res.recovered:
-                    self._emit_state("listening", "Primary speech engine restored")
-                text = self.stabilizer.accept_final(res.text)
+                early_text = ""
+                if early_tx is not None and not mid_woke:
+                    try:
+                        early_text = (await early_tx.take()) or ""
+                    except Exception:
+                        early_text = ""
+                if early_text:
+                    text = self.stabilizer.accept_final(early_text)
+                else:
+                    self._emit_state("transcribing", "Transcribing...")
+                    try:
+                        res = await self.hybrid_stt.transcribe(pcm, rate, allow_cloud=not mid_woke)
+                    except Exception as exc:
+                        self._emit_state("error", f"STT unavailable ({type(exc).__name__}); still listening")
+                        await asyncio.sleep(0.1)
+                        if self.mode == "active":
+                            self._emit_state("listening", "Active listening · try again")
+                        return
+                    if res.warning:
+                        self._emit_state("recovering", res.warning)
+                    elif res.recovered:
+                        self._emit_state("listening", "Primary speech engine restored")
+                    raw_text = res.text
+                    if mid_woke:
+                        raw_text, _ = strip_wake_word(raw_text)
+                    text = self.stabilizer.accept_final(raw_text)
                 if not text:
                     if self.mode == "active":
                         self._emit_state("listening", "Active listening · speak naturally")
@@ -454,52 +520,111 @@ class ContinuousVoiceController:
             if self.mode == "active":
                 self._emit_state("listening", "Ready for next command...")
 
-        async for pcm, rate in chunks:
+        async def utterance_worker() -> None:
+            while True:
+                item = await utterance_q.get()
+                if item is None:
+                    return
+                u_pcm, u_rate, u_early, mid_woke = item
+                try:
+                    await handle_utterance(u_pcm, u_rate, u_early, mid_woke)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    self._emit_state("error", f"Voice error ({type(exc).__name__})")
+
+        worker_task = asyncio.create_task(utterance_worker())
+        playback_cb = self.playback_active or (
+            (lambda: self.speaker.is_speaking) if self.speaker is not None else None
+        )
+        try:
+            async for pcm, rate in chunks:
+                if self._stop:
+                    break
+                if vad is None:
+                    vad = ConversationVAD(
+                        rate=rate,
+                        playback_active=playback_cb,
+                        playback_dbfs=self.playback_dbfs,
+                        neural_vad=SileroVAD(),
+                    )
+                if early is None and self.early_enabled:
+                    early = EarlyTranscriber(_ActiveEarlyAdapter(self.hybrid_stt), rate=rate)
+                if self.on_level is not None:
+                    self.on_level(mic_amplitude(pcm))
+
+                if self.mode == "paused":
+                    continue
+
+                if (
+                    self.mode == "active"
+                    and not in_speech
+                    and self.active_idle_timeout_s > 0
+                    and (time.monotonic() - self._last_active_t) > self.active_idle_timeout_s
+                ):
+                    self.sleep("Idle timeout · ambient listening")
+
+                now = time.monotonic()
+                if early is not None and self.mode == "active":
+                    early.feed(pcm, rate)
+                wake_due = (
+                    self.mode == "ambient"
+                    and self.wake_word_enabled
+                    and self.wake_spot_every_s > 0
+                    and not woke_mid_utterance
+                    and (pending_wake is None or pending_wake.done())
+                    and (now - last_wake_t) >= self.wake_spot_every_s
+                )
+                partial_due = (
+                    self.mode == "active"
+                    and accept_partials
+                    and (self._pending_partial is None or self._pending_partial.done())
+                    and (now - last_partial_t) >= self.partial_every_s
+                )
+                for ev in vad.feed(pcm, emit_speech=(partial_due or wake_due)):
+                    if ev.kind == "start":
+                        in_speech = True
+                        woke_mid_utterance = False
+                        self._last_active_t = now
+                        accept_partials = self.mode == "active"
+                        last_partial_t = now
+                        last_wake_t = now
+                        self.stabilizer.reset_partial()
+                        # Immediate barge-in when user starts speaking while TTS is speaking!
+                        if self.speaker is not None and self.speaker.is_speaking:
+                            self.speaker.stop()
+                        if self.mode == "active":
+                            self._emit_state("speech_detected", "Hearing speech...")
+                    elif ev.kind == "speech":
+                        if self.mode == "active" and partial_due:
+                            last_partial_t = now
+                            self._pending_partial = asyncio.create_task(run_partial(ev.pcm, rate))
+                        elif self.mode == "ambient" and wake_due:
+                            last_wake_t = now
+                            pending_wake = asyncio.create_task(spot_wake(ev.pcm, rate))
+                    elif ev.kind == "end":
+                        in_speech = False
+                        self._last_active_t = now
+                        mid_w = woke_mid_utterance
+                        woke_mid_utterance = False
+                        # Enqueue utterance so mic ingestion & VAD barge-in stay unblocked.
+                        utterance_q.put_nowait((ev.pcm, rate, early if self.mode == "active" else None, mid_w))
+
+            if vad is not None and not self._stop:
+                for ev in vad.flush():
+                    utterance_q.put_nowait((ev.pcm, rate, early if self.mode == "active" else None, woke_mid_utterance))
+        finally:
+            if pending_wake is not None and not pending_wake.done():
+                pending_wake.cancel()
+                await asyncio.gather(pending_wake, return_exceptions=True)
+            if self._pending_partial is not None and not self._pending_partial.done():
+                self._pending_partial.cancel()
+                await asyncio.gather(self._pending_partial, return_exceptions=True)
             if self._stop:
-                break
-            if vad is None:
-                vad = ConversationVAD(rate=rate)
-            if self.on_level is not None:
-                self.on_level(mic_amplitude(pcm))
-
-            if self.mode == "paused":
-                continue
-
-            if (
-                self.mode == "active"
-                and not in_speech
-                and self.active_idle_timeout_s > 0
-                and (time.monotonic() - self._last_active_t) > self.active_idle_timeout_s
-            ):
-                self.sleep("Idle timeout · ambient listening")
-
-            now = time.monotonic()
-            partial_due = (
-                self.mode == "active"
-                and accept_partials
-                and (self._pending_partial is None or self._pending_partial.done())
-                and (now - last_partial_t) >= self.partial_every_s
-            )
-            for ev in vad.feed(pcm, emit_speech=partial_due):
-                if ev.kind == "start":
-                    in_speech = True
-                    self._last_active_t = now
-                    accept_partials = self.mode == "active"
-                    last_partial_t = now
-                    self.stabilizer.reset_partial()
-                    # Immediate barge-in when user starts speaking while TTS is speaking!
-                    if self.speaker is not None and self.speaker.is_speaking:
-                        self.speaker.stop()
-                    if self.mode == "active":
-                        self._emit_state("speech_detected", "Hearing speech...")
-                elif ev.kind == "speech" and self.mode == "active":
-                    last_partial_t = now
-                    self._pending_partial = asyncio.create_task(run_partial(ev.pcm, rate))
-                elif ev.kind == "end":
-                    in_speech = False
-                    self._last_active_t = now
-                    await handle_utterance(ev.pcm, rate)
-
-        if vad is not None and not self._stop:
-            for ev in vad.flush():
-                await handle_utterance(ev.pcm, rate)
+                worker_task.cancel()
+                await asyncio.gather(worker_task, return_exceptions=True)
+            else:
+                await utterance_q.put(None)
+                await worker_task
+            if early is not None:
+                early.reset()

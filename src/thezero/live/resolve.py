@@ -263,6 +263,7 @@ class Resolver:
         max_choices: int = 40,
         *,
         elements: ElementStore | None = None,
+        ocr_fn: Callable[[Frame], Any] | None = None,
     ):
         self.ax_query = ax_query
         self.elements = elements
@@ -270,7 +271,8 @@ class Resolver:
         self.frame = frame
         self.chooser = chooser  # a Decider; None disables the choice tier
         self.max_choices = max_choices
-        self.stats = {"ax": 0, "ax_choice": 0, "grounder": 0, "miss": 0}
+        self.ocr_fn = ocr_fn
+        self.stats = {"ax": 0, "ax_choice": 0, "ocr": 0, "grounder": 0, "miss": 0}
 
     def _found(self, c: dict, via: str, t0: float, score: float) -> Found:
         return Found(
@@ -355,6 +357,30 @@ class Resolver:
             if c is not None:
                 self.stats["ax_choice"] += 1
                 return self._found(c, "ax+choice", t0, 0.8)
+        frame = self.frame()
+        if self.ocr_fn is not None and frame is not None:
+            try:
+                from ..capture.ocr import match_ocr_target
+
+                ocr_res = self.ocr_fn(frame)
+                if asyncio.iscoroutine(ocr_res):
+                    ocr_res = await ocr_res
+                hit = match_ocr_target(target, ocr_res)
+                # Ensure the frame is still current before returning pixel coordinates.
+                latest_frame = self.frame()
+                if hit is not None and (latest_frame is None or latest_frame.seq == frame.seq):
+                    self.stats["ocr"] += 1
+                    return Found(
+                        int(hit["x"]),
+                        int(hit["y"]),
+                        str(hit.get("label") or target),
+                        "ocr",
+                        (time.perf_counter() - t0) * 1000,
+                        float(hit.get("score") or 0.65),
+                        "AXStaticText",
+                    )
+            except Exception:
+                pass
         frame = self.frame()
         if self.grounder is not None and frame is not None:
             try:

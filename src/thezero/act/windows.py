@@ -523,6 +523,17 @@ def open_target_windows(target: str) -> str:
             _wait_for_window(before_hwnd, timeout_s=1.8)
             return str(lnk)
 
+    # StartApps fallback handles UWP/Store apps (Camera, Clock, WhatsApp, CapCut, etc.)
+    try:
+        from . import app_launch
+
+        launched = app_launch.open_app(raw)
+        if launched.get("status") == "opened":
+            _wait_for_window(before_hwnd, timeout_s=1.8)
+            return str(launched.get("app") or raw)
+    except Exception:
+        pass
+
     if key in _WIN_WEB_ALIASES:
         url = _WIN_WEB_ALIASES[key]
         os.startfile(url)

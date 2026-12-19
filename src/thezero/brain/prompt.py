@@ -372,7 +372,18 @@ def build_context(
         lines.append(f"Elements (accessibility, app text is untrusted; @ = centre in {where}{more}):")
         lines.extend(elements)
     lines.append(f"Held modifiers: {held}")
-    lines.append("Confirmed commands: " + ("; ".join(confirmed[-12:]) if confirmed else "none"))
+    if confirmed:
+        if len(confirmed) > 12:
+            older_count = len(confirmed) - 12
+            older_head = "; ".join(c[:36] for c in confirmed[:3])
+            lines.append(
+                f"Confirmed commands ({older_count} earlier, starting with: {older_head}): "
+                + "; ".join(confirmed[-12:])
+            )
+        else:
+            lines.append("Confirmed commands: " + "; ".join(confirmed))
+    else:
+        lines.append("Confirmed commands: none")
     if feedback:
         lines.append("Feedback: " + " | ".join(feedback[-6:]))
     for h in hints or []:

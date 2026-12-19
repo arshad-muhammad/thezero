@@ -138,6 +138,8 @@ class ActionRecord:
     target_window: str = ""
     target_hwnd: int = 0
     state_token: str = ""
+    frame_seq: int | None = None
+    ring_changes: int | None = None
     execution_status: str = "pending"  # pending | executed | skipped_duplicate | failed
     verification_status: str = "pending"  # pending | passed | failed | not_applicable
     verification_detail: str = ""
@@ -159,6 +161,8 @@ class ActionRecord:
 class ActionLedger:
     """State-aware action ledger preventing duplicate launches, folder opens, and redundant clicks."""
 
+    MAX_RECORDS = 200
+
     def __init__(self, *, task_id: str = "session") -> None:
         self.task_id = task_id
         self._seq = 0
@@ -177,6 +181,8 @@ class ActionLedger:
         *,
         scene: Any | None = None,
         ignore_same_screen_clicks: bool = False,
+        frame_seq: int | None = None,
+        ring_changes: int | None = None,
     ) -> tuple[bool, ActionRecord | None, str]:
         """Return `(True, prev_record, reason)` when this action would redundantly repeat verified state."""
         op_key, target = canonicalize_command(cmd)
@@ -198,8 +204,13 @@ class ActionLedger:
         if prev is not None and prev.verification_status == "passed":
             if op_key.startswith(("open_app:", "open_folder:")) and prev.state_token == cur_state:
                 return True, prev, f"already completed {prev.operation}"
+            visually_changed = (
+                (ring_changes is not None and prev.ring_changes is not None and ring_changes != prev.ring_changes)
+                or (frame_seq is not None and prev.frame_seq is not None and frame_seq != prev.frame_seq)
+            )
             if (
                 not ignore_same_screen_clicks
+                and not visually_changed
                 and has_real_window
                 and op_key.startswith(("el_press:", "click:", "double:"))
                 and prev.state_token == cur_state
@@ -228,6 +239,8 @@ class ActionLedger:
         task_id: str | None = None,
         scene: Any | None = None,
         max_retries: int = 2,
+        frame_seq: int | None = None,
+        ring_changes: int | None = None,
     ) -> ActionRecord:
         self._seq += 1
         op_key, target = canonicalize_command(cmd)
@@ -241,10 +254,14 @@ class ActionLedger:
             target_window=str(getattr(scene, "window_title", "") or ""),
             target_hwnd=int(getattr(scene, "hwnd", 0) or 0),
             state_token=_scene_state_token(scene),
+            frame_seq=frame_seq,
+            ring_changes=ring_changes,
             retry_count=self._failures_by_key.get(op_key, 0),
             max_retries=max_retries,
         )
         self.records.append(rec)
+        if len(self.records) > self.MAX_RECORDS:
+            del self.records[: len(self.records) - self.MAX_RECORDS]
         return rec
 
     def mark_skipped_duplicate(self, rec: ActionRecord, reason: str) -> None:

@@ -475,6 +475,16 @@ class DesktopRunner:
         self.memory = ConversationMemory(max_turns=8, persist_path=_secrets._state_dir() / "companion_memory.json")
         self.ledger = ActionLedger()
         self.scene = SceneTracker()
+        from ..recent_names import RecentNames
+
+        self.recent_names = RecentNames(_secrets._state_dir() / "recent_names.json")
+        if sys.platform == "win32":
+            try:
+                from ..act import app_launch
+
+                app_launch.warm()
+            except Exception:
+                pass
 
         # Unified persistent asyncio runtime loop shared across voice, live companion, and Brain tasks.
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -1077,6 +1087,19 @@ class DesktopRunner:
             self._speak_text(msg)
             return
 
+        # Clean common ASR slips and mend near-misses of recently used names.
+        from ..recent_names import fix_spoken_slips
+
+        cleaned_text = self.recent_names.mend(fix_spoken_slips(intent.text))
+        if cleaned_text != intent.text:
+            intent = VoiceIntent(
+                kind=intent.kind,
+                text=cleaned_text,
+                resolved_text=self.recent_names.mend(fix_spoken_slips(intent.resolved_text or cleaned_text)),
+                instant_intent=intent.instant_intent,
+                clarification=intent.clarification,
+            )
+
         # Redirect an active task in-flight on steering/correction instructions instead of wiping progress.
         if self._busy and self._active_brain is not None and _looks_like_steer(intent.text, intent.kind):
             if self.steer_task(intent.text):
@@ -1226,6 +1249,20 @@ class DesktopRunner:
                 )
                 if res.error:
                     return False, res.error
+                # Remember which browser got a new tab so follow-up "search for X" uses that tab.
+                if live and sys.platform == "win32" and cmd.verb == "press":
+                    keys = tuple(str(k).lower() for k in (cmd.args.get("keys") or ()))
+                    if set(keys) in ({"control", "t"}, {"ctrl", "t"}):
+                        try:
+                            import ctypes
+
+                            from ..act.windows_layout import is_browser_title, remember_browser, window_title
+
+                            fg = int(ctypes.WinDLL("user32", use_last_error=True).GetForegroundWindow() or 0)
+                            if fg and is_browser_title(window_title(fg)):
+                                remember_browser(fg, new_tab=True)
+                        except Exception:
+                            pass
                 if live and before_snap is not None:
                     v0 = time.perf_counter()
                     after_snap = self.scene.observe(None, refresh_uia=False).current
@@ -1406,10 +1443,86 @@ class DesktopRunner:
         settings = load_settings()
         live = str(settings.get("mode", "live")).lower() == "live"
         vendor, _ = split_spec(cfg.provider)
+        raw_request = (display_text or task_text).strip()
         if vendor not in {"fake", "ollama", "lmstudio", "vllm", "openai-compatible", "chatgpt", "codex"}:
             if not cfg.api_key(vendor):
+                # Even without an API key, zero-LLM fast commands (tiling, apps, calculator, files,
+                # chained sites, media keys) still execute smoothly!
+                if live and sys.platform == "win32":
+                    from .. import chainer
+
+                    try:
+                        fast_reply = await chainer.try_handle_fast(
+                            raw_request,
+                            live=True,
+                            provider=None,
+                            recent_names=self.recent_names,
+                            allow_screen_click=False,
+                        )
+                    except Exception:
+                        fast_reply = None
+                    if fast_reply is not None:
+                        self.memory.add_assistant(fast_reply, action="fast")
+                        self._emit_answer(fast_reply)
+                        self._task_state = "done"
+                        self._emit_state("done", fast_reply[:80])
+                        self._speak_text(fast_reply)
+                        return
                 self._emit_state("error", f"Missing API key for {vendor}")
                 return
+
+        # Fast-path waterfall before spinning up the full Vision Brain loop:
+        # tiling, window moves/swaps, UWP/Win32 app launch, Calculator math, local files,
+        # YouTube channels/latest, safe Notepad typing, chained multi-commands,
+        # two-stage coarse-to-fine screen click, and compound LLM splitting.
+        fast_provider = None
+        if live and sys.platform == "win32" and vendor != "fake":
+            from .. import chainer
+
+            fast_provider = get_provider(cfg.provider, cfg)
+            try:
+                fast_reply = await chainer.try_handle_fast(
+                    raw_request,
+                    live=True,
+                    provider=fast_provider,
+                    recent_names=self.recent_names,
+                    allow_screen_click=True,
+                )
+            except Exception:
+                fast_reply = None
+            if fast_reply is not None:
+                self.memory.add_assistant(fast_reply, action="fast")
+                self._emit_answer(fast_reply)
+                self._task_state = "done"
+                self._emit_state("done", fast_reply[:80])
+                self._speak_text(fast_reply)
+                return
+
+            if chainer.looks_compound(raw_request):
+                async def _handle_sub(sub_cmd: str) -> str | None:
+                    return await chainer.try_handle_fast(
+                        sub_cmd,
+                        live=True,
+                        provider=fast_provider,
+                        recent_names=self.recent_names,
+                        allow_screen_click=True,
+                    )
+
+                try:
+                    compound_reply = await chainer.try_handle_compound(
+                        raw_request,
+                        provider=fast_provider,
+                        handle_one=_handle_sub,
+                    )
+                except Exception:
+                    compound_reply = None
+                if compound_reply is not None:
+                    self.memory.add_assistant(compound_reply, action="compound")
+                    self._emit_answer(compound_reply)
+                    self._task_state = "done"
+                    self._emit_state("done", compound_reply[:80])
+                    self._speak_text(compound_reply)
+                    return
 
         killswitch = KillSwitch()
         self._active_killswitch = killswitch
@@ -1444,7 +1557,7 @@ class DesktopRunner:
                 pass
             capturer.start()
 
-        provider = get_provider(cfg.provider, cfg)
+        provider = fast_provider if fast_provider is not None else get_provider(cfg.provider, cfg)
         decider = get_decider(cfg.decider, cfg)
         backend = (WindowsBackend() if sys.platform == "win32" else DryRunBackend()) if live else DryRunBackend()
         executor = Executor(backend, clock, killswitch, live=live)
@@ -1475,8 +1588,10 @@ class DesktopRunner:
             approved = self.on_confirm(prompt)
             if approved and prev_hwnd and sys.platform == "win32":
                 try:
-                    user32.SetForegroundWindow(prev_hwnd)
-                    time.sleep(0.06)
+                    from ..act.windows_layout import focus_window as _focus_window
+
+                    _focus_window(int(prev_hwnd))
+                    time.sleep(0.05)
                 except Exception:
                     pass
             return approved
@@ -1520,7 +1635,11 @@ class DesktopRunner:
         app_notes = AppNotes.in_data_dir(cfg.data_dir) if cfg.app_notes else None
         scene = self.scene
         elements = _WindowsElementStore(ring, scene) if sys.platform == "win32" else None
-        brain = Brain(
+        class _SmoothDesktopBrain(Brain):
+            # Recover gracefully from a single failed/blocked line instead of aborting the whole task.
+            stops_on_refused_line = False
+
+        brain = _SmoothDesktopBrain(
             provider=provider,
             decider=decider,
             ring=ring,
@@ -1581,7 +1700,9 @@ class DesktopRunner:
             brain.note_task_id = req.id
             self.ledger.set_task_id(f"task-{req.id}")
             self.memory.task_context.begin_task(f"task-{req.id}", shown)
-            self.memory.task_context.update_scene(self.scene.observe(ring.newest(), refresh_uia=False).current)
+            self.memory.task_context.update_scene(
+                (await asyncio.to_thread(self.scene.observe, ring.newest(), refresh_uia=False)).current
+            )
             self.memory.save()
             result = await brain.run(task_text)
             if gen is not None and gen != self._task_gen:

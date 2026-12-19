@@ -16,7 +16,7 @@ from .events import HeldState, OSEvent, plan_events, release_all
 from .mapping import Mapping
 
 INPUT_VERBS = {"move", "click", "double", "drag", "scroll", "type", "press", "hold", "release", "wait"}
-WINDOWS_TYPE_GAP_S = 0.012
+WINDOWS_TYPE_GAP_S = 0.004
 
 
 @dataclass
@@ -50,10 +50,38 @@ class Executor:
         if cmd.verb in ELEMENT_VERBS:
             el = cmd.args.get("element")
             if isinstance(el, dict) and all(k in el for k in ("x", "y", "w", "h")) and frame is not None:
+                is_win_live = self.live and getattr(self.backend, "name", "") == "sendinput"
+                # Prefer semantic UIA Invoke/Selection/Focus on Windows before falling back to raw pixels.
+                if is_win_live and sys.platform == "win32" and cmd.verb in {"el_press", "el_focus"}:
+                    el_title = str(el.get("title") or el.get("label") or "").strip()
+                    el_auto_id = str(el.get("auto_id") or el.get("identifier") or "").strip()
+                    if el_title or el_auto_id:
+                        try:
+                            import ctypes
+
+                            from .windows_uia import invoke_uia_element
+
+                            fg_hwnd = int(ctypes.WinDLL("user32", use_last_error=True).GetForegroundWindow() or 0)
+                            if fg_hwnd:
+                                el_role = str(el.get("role") or "").strip()
+                                uia_res = await asyncio.to_thread(
+                                    invoke_uia_element,
+                                    fg_hwnd,
+                                    title=el_title,
+                                    auto_id=el_auto_id,
+                                    roles={el_role} if el_role else None,
+                                    focus_only=(cmd.verb == "el_focus"),
+                                    time_budget_s=0.22,
+                                )
+                                if uia_res is not None:
+                                    res.posted_t = self.clock.now()
+                                    res.injected = True
+                                    return res
+                        except Exception:
+                            pass
                 cx = int(el["x"] + el["w"] // 2)
                 cy = int(el["y"] + el["h"] // 2)
                 mapping = Mapping.for_frame(frame)
-                is_win_live = self.live and getattr(self.backend, "name", "") == "sendinput"
                 chunk = 1 if is_win_live else 20
                 click_cmd = Command("click", {"x": cx, "y": cy, "button": "left", "count": 1}, f"click {cx} {cy}", cmd.index)
                 res.events = plan_events(click_cmd, mapping, deepcopy(self.held), type_chunk=chunk)
@@ -79,7 +107,7 @@ class Executor:
 
                 try:
                     target = cmd.args.get("text") or cmd.args.get("target", "")
-                    res.opened_app = open_target_windows(target)
+                    res.opened_app = await asyncio.to_thread(open_target_windows, target)
                     res.posted_t = self.clock.now()
                     res.injected = True
                 except Exception as exc:

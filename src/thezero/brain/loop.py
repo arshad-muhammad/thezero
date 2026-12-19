@@ -1248,13 +1248,17 @@ class Brain:
             return
         if not self.cfg.dry_run and not self.cfg.app_client and cmd.verb in MUTATING:
             cur_scene = self.scene.last or self.scene.observe(frame, refresh_uia=False).current
-            dup, _prev_rec, dup_reason = self.ledger.is_duplicate(cmd, scene=cur_scene)
+            cur_seq = getattr(frame, "seq", None) if frame is not None else getattr(self.ring, "seq", None)
+            cur_changes = getattr(self.ring, "changes", None)
+            dup, _prev_rec, dup_reason = self.ledger.is_duplicate(
+                cmd, scene=cur_scene, frame_seq=cur_seq, ring_changes=cur_changes
+            )
             if dup:
                 self._not_run(cmd)
                 if assessment is not None:
                     assessment.cancel()
                 await self.gate.finalize(cmd, Verdict("deny", f"duplicate action: {dup_reason}"))
-                rec = self.ledger.begin(cmd, scene=cur_scene)
+                rec = self.ledger.begin(cmd, scene=cur_scene, frame_seq=cur_seq, ring_changes=cur_changes)
                 self.ledger.mark_skipped_duplicate(rec, dup_reason)
                 timing.dispatched_t = self.clock.now()
                 timing.extra["verdict"] = "deny"
@@ -1355,7 +1359,16 @@ class Brain:
             if (not self.cfg.dry_run and cmd.verb in MUTATING)
             else None
         )
-        ledger_rec = self.ledger.begin(cmd, scene=before_snap) if cmd.verb in MUTATING else None
+        ledger_rec = (
+            self.ledger.begin(
+                cmd,
+                scene=before_snap,
+                frame_seq=getattr(frame, "seq", None) if frame is not None else getattr(self.ring, "seq", None),
+                ring_changes=changes0,
+            )
+            if cmd.verb in MUTATING
+            else None
+        )
         exec_t0 = time.perf_counter()
         if refocus_error:
             res = ExecResult(cmd, error=refocus_error)
@@ -1442,9 +1455,12 @@ class Brain:
                     timing.dispatched_t, min(0.35, self.cfg.app_response_timeout_s), client_t=res.posted_client_t
                 )
             after_frame = self.ring.newest() or frame
-            after_snap = self.scene.observe(
-                after_frame,
-                refresh_uia=(cmd.verb in {"open", "click", "double", "el_press", "press"}),
+            after_snap = (
+                await asyncio.to_thread(
+                    self.scene.observe,
+                    after_frame,
+                    refresh_uia=(cmd.verb in {"open", "click", "double", "el_press", "press"}),
+                )
             ).current
             verified, v_reason = verify_action_effect(
                 before_snap,

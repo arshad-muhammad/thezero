@@ -193,7 +193,17 @@ class WindowsFrontApp:
             hwnd = found[0]
             if user32.IsIconic(hwnd):
                 user32.ShowWindow(hwnd, 9)  # SW_RESTORE
-            return bool(user32.SetForegroundWindow(hwnd))
+            if int(user32.GetForegroundWindow() or 0) == hwnd:
+                return True
+            if user32.SetForegroundWindow(hwnd):
+                return True
+            # Windows foreground-lock fallback: tap Alt and temporarily attach thread input.
+            try:
+                from .windows_layout import focus_window as _focus_window
+
+                return _focus_window(hwnd)
+            except Exception:
+                return False
         except Exception:
             return False
 

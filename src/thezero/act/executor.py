@@ -119,6 +119,20 @@ class Executor:
         if cmd.verb == "copy" and self.live:
             res.error = "copy needs the TheZero app client"
             return res
+        if cmd.verb in {"new_tab", "switch_tab", "tile", "move_window", "calc", "open_file"}:
+            if not self.live:
+                res.posted_t = self.clock.now()
+                return res
+            if sys.platform != "win32":
+                res.error = f"{cmd.verb} is only supported on Windows"
+                return res
+            try:
+                await self._run_native_win_cmd(cmd, res)
+            except Exception as exc:
+                res.error = str(exc)
+            res.posted_t = self.clock.now()
+            res.injected = res.error is None
+            return res
         if cmd.verb not in INPUT_VERBS:
             res.posted_t = self.clock.now()
             return res
@@ -140,6 +154,66 @@ class Executor:
         res.posted_t = self.clock.now()
         res.injected = self.live and res.error is None
         return res
+
+    async def _run_native_win_cmd(self, cmd: Command, res: ExecResult) -> None:
+        from . import app_launch, browser_tabs, windows_layout
+
+        v = cmd.verb
+        if v == "new_tab":
+            ok = await asyncio.to_thread(windows_layout.open_new_tab)
+            if not ok:
+                res.error = "no browser window available for new_tab"
+            return
+        if v == "switch_tab":
+            query = str(cmd.args.get("text") or "").strip()
+            out = await asyncio.to_thread(browser_tabs.switch_to_tab, query)
+            if not out.get("ok"):
+                res.error = str(out.get("error") or f"could not switch to tab {query!r}")
+            else:
+                res.opened_app = str(out.get("title") or query)
+            return
+        if v == "tile":
+            count = cmd.args.get("count")
+            if isinstance(count, int):
+                out = await asyncio.to_thread(windows_layout.open_tiled, count)
+            else:
+                from .. import tile_intent
+
+                text = str(cmd.args.get("text") or "")
+                urls = tile_intent.parse_sites(text)
+                if urls:
+                    out = await asyncio.to_thread(windows_layout.open_tiled, len(urls), urls)
+                else:
+                    out = await asyncio.to_thread(windows_layout.tile_existing, text)
+            if out.get("status") == "failed":
+                res.error = str(out.get("error") or "tiling failed")
+            return
+        if v == "move_window":
+            app = str(cmd.args.get("app") or "").strip()
+            region = windows_layout.region_of(str(cmd.args.get("region") or ""))
+            if not region:
+                res.error = f"unknown region {cmd.args.get('region')!r}"
+                return
+            hwnd = await asyncio.to_thread(windows_layout.find_by_title, app, 1.5)
+            if not hwnd or not await asyncio.to_thread(windows_layout.move_to, hwnd, region):
+                res.error = f"could not move {app!r} to {region}"
+            return
+        if v == "calc":
+            raw = str(cmd.args.get("text") or "").strip()
+            expr = app_launch.calc_expr(raw) or app_launch.math_expr(raw) or raw
+            ok = await asyncio.to_thread(app_launch.calculator_type, expr)
+            if not ok:
+                res.error = "could not type into Calculator"
+            else:
+                res.opened_app = app_launch.eval_expr(expr) or expr
+            return
+        if v == "open_file":
+            name = str(cmd.args.get("text") or "").strip()
+            out = await asyncio.to_thread(app_launch.open_local_file, name)
+            if out.get("status") != "opened":
+                res.error = str(out.get("error") or f"could not open file {name!r}")
+            else:
+                res.opened_app = str(out.get("name") or name)
 
     async def _post_events(self, res: ExecResult) -> None:
         prev: OSEvent | None = None

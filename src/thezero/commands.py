@@ -65,6 +65,12 @@ VERBS = {
     "open",
     "ink",
     "copy",
+    "new_tab",
+    "switch_tab",
+    "tile",
+    "move_window",
+    "calc",
+    "open_file",
 } | INK_VERBS
 VERB_ALIASES = {
     "doubleclick": "double",
@@ -85,7 +91,8 @@ VERB_ALIASES = {
 # Element commands (internal verbs; the wire line is `press #N`, `type #N "..."`,
 # `focus #N`). They act on an accessibility element by its id in the table.
 ELEMENT_VERBS = {"el_press", "el_type", "el_focus"}
-MUTATING = {"click", "double", "drag", "type", "press", "hold", "scroll", "open", "copy"} | ELEMENT_VERBS
+NATIVE_VERBS = {"new_tab", "switch_tab", "tile", "move_window", "calc", "open_file"}
+MUTATING = {"click", "double", "drag", "type", "press", "hold", "scroll", "open", "copy"} | ELEMENT_VERBS | NATIVE_VERBS
 POINTER = {"move", "click", "double", "drag", "scroll", "inspect"}
 # Mouse drawing in one turn, enforced by the brain where lines run (not only
 # said in the prompt): at most this many strokes (a `drag` line, or a `hold
@@ -107,7 +114,7 @@ COORD_VERBS = POINTER | {"point_at", "circle", "arrow", "highlight", "copy"}
 # refused in code (brain and client), so a verb added later is refused until
 # it is listed here.
 GUIDE_VERBS = {"say", "done", "note", "task", "wait", "inspect"} | SHOW_VERBS
-STRING_VERBS = {"type", "say", "done", "note", "point", "open"}
+STRING_VERBS = {"type", "say", "done", "note", "point", "open", "switch_tab", "calc", "open_file"}
 MAX_WAIT_MS = 10_000
 MIN_COPY_PX = 8  # copy X Y W H: smaller than this is a slip, not a picture
 MAX_TYPE_CHARS = 2_000
@@ -413,6 +420,26 @@ def parse_line(
 
     if verb in INK_VERBS:
         return draw.parse(verb, verb_word, rest, raw, index, in_bounds, (width, height), elements, Command)
+
+    if verb == "new_tab":
+        return Command("new_tab", {}, raw, index)
+
+    if verb == "tile":
+        if rest.strip().isdigit():
+            n = max(1, min(9, int(rest.strip())))
+            return Command("tile", {"count": n, "urls": []}, raw, index)
+        if _unterminated_quote(rest):
+            return bad("unterminated quoted string")
+        text = _unquote(rest).strip()
+        if not text:
+            return bad('tile needs a count (e.g. tile 4) or sites (e.g. tile "youtube, github")')
+        return Command("tile", {"text": text}, raw, index)
+
+    if verb == "move_window":
+        qm = re.match(r'^"((?:[^"\\]|\\.)+)"\s+"((?:[^"\\]|\\.)+)"$', rest.strip())
+        if not qm:
+            return bad('move_window needs "app" "region"')
+        return Command("move_window", {"app": qm.group(1), "region": qm.group(2)}, raw, index)
 
     if verb in STRING_VERBS:
         quoted = len(rest) >= 2 and rest[0] in "\"'" and rest[-1] == rest[0]

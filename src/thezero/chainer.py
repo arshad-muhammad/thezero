@@ -820,22 +820,99 @@ def _is_opener_cmd(cmd: str) -> bool:
     return bool(re.match(r"^\s*(?:open|launch|start|search|look up|show(?: me)?|go to|take me to|directions)\b", cmd, re.I))
 
 
+_SWITCH_TAB = re.compile(
+    r"^(?:please\s+)?(?:switch|go|jump|change)\s+(?:to\s+)?(?:the\s+|my\s+)?(.+?)\s+tab$",
+    re.I,
+)
+_LIST_TABS = re.compile(
+    r"^(?:which|what)\s+(?:tabs?|pages?|url)\s+(?:are|is)\s+(?:open|active|showing)(?:\s+right now)?[?.!]*$"
+    r"|^list\s+(?:my\s+|the\s+)?(?:open\s+)?tabs[?.!]*$",
+    re.I,
+)
+_REMEMBER = re.compile(
+    r"^(?:please\s+)?remember\s+(?:that\s+)?(.+?)[.!]*$",
+    re.I,
+)
+_RECALL = re.compile(
+    r"^(?:what\s+do\s+you\s+remember|recall)(?:\s+(?:about|for)\s+(.+?))?[?.!]*$",
+    re.I,
+)
+_FORGET = re.compile(
+    r"^(?:please\s+)?forget\s+(?:that\s+|about\s+)?(.+?)[.!]*$",
+    re.I,
+)
+
+
+async def _handle_browser_tabs(text: str) -> str | None:
+    from .act import browser_tabs
+
+    clean = strip_wake(text).strip()
+    if _LIST_TABS.match(clean):
+        return await asyncio.to_thread(browser_tabs.describe_tabs)
+    m = _SWITCH_TAB.match(clean)
+    if m:
+        query = m.group(1).strip()
+        if query.lower() in {"next", "previous", "prev", "last"}:
+            if query.lower() != "last":
+                return None  # next/prev handled by instant shortcut Ctrl+Tab
+        out = await asyncio.to_thread(browser_tabs.switch_to_tab, query)
+        if out.get("ok"):
+            return f"Switched to {out.get('title', 'tab')}."
+        return str(out.get("error") or f"Could not find a tab matching {query}.")
+    return None
+
+
+def _handle_memory(text: str, memory_store: Any | None) -> str | None:
+    if memory_store is None:
+        return None
+    clean = strip_wake(text).strip()
+    m = _REMEMBER.match(clean)
+    if m:
+        fact = m.group(1).strip()
+        kv = re.match(r"^my\s+([a-z][\w ]{1,30}?)\s+is\s+(.+)$", fact, re.I)
+        key = kv.group(1).strip().lower() if kv else ""
+        res = memory_store.remember(fact, fact_key=key, source="user")
+        if res.get("status") == "active":
+            return f"Remembered: {fact}."
+        return None
+    m = _RECALL.match(clean)
+    if m:
+        q = (m.group(1) or "").strip()
+        hits = memory_store.search(q, limit=5)
+        if not hits:
+            return f"I don't have anything saved about {q}." if q else "I don't have any saved memories yet."
+        return "I remember: " + "; ".join(h["content"] for h in hits) + "."
+    m = _FORGET.match(clean)
+    if m:
+        target = m.group(1).strip()
+        removed = memory_store.forget(target)
+        return f"Forgot {removed} item(s)." if removed else f"Nothing saved matched {target}."
+    return None
+
+
 async def try_handle_fast(
     text: str,
     *,
     live: bool = True,
     provider: Any | None = None,
     recent_names: RecentNames | None = None,
+    memory_store: Any | None = None,
     allow_screen_click: bool = True,
 ) -> str | None:
     """Try fast deterministic/lightweight execution before the full Vision Brain loop.
 
     Returns a short user-facing reply when handled, or `None` to fall through to Brain.
     """
-    if sys.platform != "win32" or not live:
-        return None
     raw = (text or "").strip()
     if not raw:
+        return None
+
+    # 0. Persistent user memory commands work cross-platform and without an API key
+    mem_reply = _handle_memory(raw, memory_store)
+    if mem_reply is not None:
+        return mem_reply
+
+    if sys.platform != "win32" or not live:
         return None
 
     # 1. Tiling intents & follow-ups ("open 4 browsers", "top left YouTube")
@@ -843,8 +920,9 @@ async def try_handle_fast(
     if tiled is not None:
         return tiled
 
-    # 2. Pure single-command helpers
+    # 2. Pure single-command helpers (including UIA browser tab switching & listing)
     for fn in (
+        lambda: _handle_browser_tabs(raw),
         lambda: _handle_media(raw),
         lambda: _handle_calc(raw),
         lambda: _handle_latest_video(raw, recent_names),

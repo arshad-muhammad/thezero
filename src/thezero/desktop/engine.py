@@ -292,10 +292,15 @@ class _DesktopLiveBridge:
                 if not hasattr(cmd, "verb"):
                     out.append(f"{line} (error: {getattr(cmd, 'reason', 'rejected')})")
                     break
-                # Skip draw lines safely on standalone Windows overlay until an ink canvas is attached.
                 if cmd.verb in {"clear", "box", "highlight", "circle", "ellipse", "line", "arrow", "stroke", "step", "label", "card", "text", "pen", "marker", "erase", "answer"}:
                     if cmd.verb == "answer" and cmd.args.get("text"):
                         self.runner._emit_answer(str(cmd.args["text"]))
+                    ink = getattr(self.runner, "_ink", None)
+                    if ink is not None:
+                        if cmd.verb == "clear":
+                            ink.clear()
+                        elif cmd.verb in {"box", "highlight", "circle", "arrow", "label", "text", "answer"}:
+                            ink.draw(cmd.verb, cmd.args)
                     out.append(f"{line} (ok)")
                     continue
                 ax = element_chain(cmd.args["x"], cmd.args["y"]) if sys.platform == "win32" and "x" in cmd.args and "y" in cmd.args else None
@@ -478,6 +483,13 @@ class DesktopRunner:
         from ..recent_names import RecentNames
 
         self.recent_names = RecentNames(_secrets._state_dir() / "recent_names.json")
+        from ..memory_store import MemoryStore
+        from ..shortcuts import ShortcutStore
+        from .ink import HighlightOverlay
+
+        self.shortcuts = ShortcutStore(_secrets._state_dir() / "shortcuts.sqlite")
+        self.memory_store = MemoryStore(_secrets._state_dir() / "memories.sqlite")
+        self._ink = HighlightOverlay()
         if sys.platform == "win32":
             try:
                 from ..act import app_launch
@@ -1297,6 +1309,8 @@ class DesktopRunner:
     def shutdown(self) -> None:
         self.stop_voice_session()
         self.stop()
+        if getattr(self, "_ink", None) is not None:
+            self._ink.close()
         loop, self._loop = self._loop, None
         t, self._loop_thread = self._loop_thread, None
         if loop is not None and not loop.is_closed():
@@ -1457,6 +1471,7 @@ class DesktopRunner:
                             live=True,
                             provider=None,
                             recent_names=self.recent_names,
+                            memory_store=self.memory_store,
                             allow_screen_click=False,
                         )
                     except Exception:
@@ -1472,12 +1487,39 @@ class DesktopRunner:
                 return
 
         # Fast-path waterfall before spinning up the full Vision Brain loop:
-        # tiling, window moves/swaps, UWP/Win32 app launch, Calculator math, local files,
+        # persistent memory, learned shortcuts, tiling, browser tab switch/list,
+        # window moves/swaps, UWP/Win32 app launch, Calculator math, local files,
         # YouTube channels/latest, safe Notepad typing, chained multi-commands,
         # two-stage coarse-to-fine screen click, and compound LLM splitting.
         fast_provider = None
         if live and sys.platform == "win32" and vendor != "fake":
             from .. import chainer
+
+            # Learned shortcut replay (<1 ms) when the exact template shape was learned before
+            hit = self.shortcuts.match(raw_request)
+            if hit is not None and hit.get("intent") == "fast_cmd":
+                replay_cmd = str((hit.get("slots") or {}).get("cmd") or "").strip()
+                if replay_cmd:
+                    q = str((hit.get("slots") or {}).get("query") or "").strip()
+                    expanded = replay_cmd.replace("{q}", q) if "{q}" in replay_cmd else replay_cmd
+                    try:
+                        replay_reply = await chainer.try_handle_fast(
+                            expanded,
+                            live=True,
+                            provider=None,
+                            recent_names=self.recent_names,
+                            memory_store=self.memory_store,
+                            allow_screen_click=False,
+                        )
+                    except Exception:
+                        replay_reply = None
+                    if replay_reply is not None:
+                        self.memory.add_assistant(replay_reply, action="shortcut")
+                        self._emit_answer(replay_reply)
+                        self._task_state = "done"
+                        self._emit_state("done", replay_reply[:80])
+                        self._speak_text(replay_reply)
+                        return
 
             fast_provider = get_provider(cfg.provider, cfg)
             try:
@@ -1486,6 +1528,7 @@ class DesktopRunner:
                     live=True,
                     provider=fast_provider,
                     recent_names=self.recent_names,
+                    memory_store=self.memory_store,
                     allow_screen_click=True,
                 )
             except Exception:
@@ -1505,6 +1548,7 @@ class DesktopRunner:
                         live=True,
                         provider=fast_provider,
                         recent_names=self.recent_names,
+                        memory_store=self.memory_store,
                         allow_screen_click=True,
                     )
 
@@ -1523,6 +1567,11 @@ class DesktopRunner:
                     self._emit_state("done", compound_reply[:80])
                     self._speak_text(compound_reply)
                     return
+
+        # Inject relevant durable FTS5 memories into the Brain prompt.
+        mem_block = self.memory_store.context_block(raw_request)
+        if mem_block and mem_block not in task_text:
+            task_text = f"{mem_block}\n\n{task_text}"
 
         killswitch = KillSwitch()
         self._active_killswitch = killswitch

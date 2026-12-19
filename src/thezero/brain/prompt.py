@@ -143,6 +143,12 @@ OPEN_COMMAND_LINE = (
 WINDOWS_OPEN_COMMAND_LINE = (
     'open "https://example.com" or open "mailto:user@example.com" (opens in browser or mail draft; encode spaces as %20)\n'
     'open "Name"               (open an app or folder directly: open "Chrome", open "Notepad", open "Downloads")\n'
+    'new_tab                   (open a new tab in the active/last browser)\n'
+    'switch_tab "query"        (switch browser tab by title or ordinal: switch_tab "GitHub", switch_tab "second")\n'
+    'tile N | tile "a, b, c"   (tile browser windows or open sites edge-to-edge in a grid)\n'
+    'move_window "app" "pos"   (move/swap window: move_window "YouTube" "top right")\n'
+    'calc "expr"               (open Calculator and compute arithmetic: calc "30 + 44")\n'
+    'open_file "name"          (open the newest matching local file from Desktop/Documents/Downloads)\n'
 )
 
 # Background mode acts inside one app at a time without the user's focus or

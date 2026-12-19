@@ -239,7 +239,29 @@ class LocalDecider:
                 if q.name == "addressed_to_agent":
                     a.probability = 0.85 if imperative(text) else 0.3
                 elif q.name == "needs_replan":
-                    a.probability = 0.1
+                    if state:
+                        if state.get("unexpected_change") or state.get("app_switched"):
+                            a.probability = 0.8
+                        elif state.get("large_diff"):
+                            a.probability = 0.65
+                        else:
+                            a.probability = 0.1
+                    else:
+                        a.probability = 0.1
+                elif q.name == "step_done":
+                    if state:
+                        if state.get("error") or state.get("no_change"):
+                            a.probability = 0.15
+                        elif state.get("verified") is True and state.get("screen_changed") is True:
+                            a.probability = 0.85
+                        elif state.get("verified") is False:
+                            a.probability = 0.25
+                        elif state.get("screen_changed") is False:
+                            a.probability = 0.2
+                        else:
+                            a.probability = 0.5
+                    else:
+                        a.probability = 0.5
                 else:
                     a.probability = 0.5
             elif q.kind == "choice":

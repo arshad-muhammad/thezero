@@ -533,7 +533,7 @@ class Brain:
             return None
         return Mapping.for_frame(frame).to_shot(gx, gy)
 
-    async def _decide(self, questions, *, text: str, images=()) -> list | None:
+    async def _decide(self, questions, *, text: str, images=(), state: dict | None = None) -> list | None:
         if self.decider is None:
             return None
         t0 = time.perf_counter()
@@ -541,7 +541,10 @@ class Brain:
             # asyncio.timeout, not wait_for: on Python 3.11 wait_for drops a
             # cancel that lands as the answer arrives (tests/test_no_wait_for.py).
             async with asyncio.timeout(8.0):
-                answers = await self.decider.decide(questions, text=text, images=list(images))
+                if state is not None and getattr(self.decider, "name", "") == "local":
+                    answers = await self.decider.decide(questions, text=text, images=list(images), state=state)
+                else:
+                    answers = await self.decider.decide(questions, text=text, images=list(images))
         except Exception as exc:
             self.print(f"decide {','.join(q.name for q in questions)} failed: {type(exc).__name__}: {str(exc)[:120]}")
             self._log("decision_error", questions=[q.name for q in questions], error=str(exc)[:300])
@@ -2212,10 +2215,28 @@ class Brain:
         frame = self.ring.newest()
         if frame is None:
             return None
+        last_rec = self.ledger.records[-1] if self.ledger.records else None
+        local_state = {
+            "screen_changed": bool(
+                self._changes_at_mutation is not None
+                and getattr(self.ring, "changes", self._changes_at_mutation) > self._changes_at_mutation
+            )
+            if self._last_mutating_cmd is not None
+            else None,
+            "verified": (
+                True
+                if (last_rec is not None and last_rec.verification_status == "passed")
+                else False
+                if (last_rec is not None and last_rec.verification_status == "failed")
+                else None
+            ),
+            "error": bool(last_rec is not None and last_rec.execution_status == "failed"),
+        }
         answers = await self._decide(
             [dq.step_done()],
             text=f"Task: {self.task}\nExpected effect: {summary}" + await self._app_state(frame),
             images=[frame],
+            state=local_state,
         )
         if not answers or answers[0].probability is None:
             return None

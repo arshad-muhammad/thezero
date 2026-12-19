@@ -469,6 +469,16 @@ def _set_clipboard_text(text: str) -> bool:
         _user32.CloseClipboard()
 
 
+def get_clipboard() -> str | None:
+    """Public helper returning current Unicode clipboard text, or None."""
+    return _get_clipboard_text()
+
+
+def set_clipboard(text: str) -> bool:
+    """Public helper replacing clipboard contents with `text`."""
+    return _set_clipboard_text(text)
+
+
 def paste_text(text: str, *, restore: bool = True) -> bool:
     """Fast clipboard paste (`Ctrl+V`) saving and restoring the previous clipboard text."""
     if _user32 is None:
@@ -969,23 +979,51 @@ def browser_window_for(words: str = "") -> tuple[int, str]:
 
 
 def navigate(hwnd: int, target: str) -> bool:
-    """Navigate an open browser window via `Ctrl+L` + fast paste/type + Enter, holding focus."""
+    """Navigate an open browser window via `Ctrl+L` + fast paste/type + Enter.
+
+    Verifies navigation by polling window title or UIA address-bar URL, retrying
+    `Ctrl+L` once if neither changes (handles slow cold New Tab pages).
+    """
     if not focus_window(hwnd):
         return False
     global LAST_NEW_TAB_AT
     remember_browser(hwnd)
     LAST_NEW_TAB_AT = 0.0
-    send_key("ctrl", "l")
-    time.sleep(0.08)
-    before = window_title(hwnd)
-    if len(target) > 20 and paste_text(target):
-        send_key("enter")
-    else:
-        type_text_fast(target + "\n")
-    time.sleep(0.22 + min(0.6, 0.004 * len(target)))
-    end = time.monotonic() + 2.2
-    while time.monotonic() < end and window_title(hwnd) == before:
-        time.sleep(0.05)
+    before_title = window_title(hwnd)
+    want_host = (urlsplit(target).hostname or "").removeprefix("www.").lower() if "://" in target else ""
+
+    def _submit() -> None:
+        send_key("ctrl", "l")
+        time.sleep(0.08)
+        if len(target) > 20 and paste_text(target):
+            send_key("enter")
+        else:
+            type_text_fast(target + "\n")
+
+    def _changed() -> bool:
+        if window_title(hwnd) != before_title:
+            return True
+        if want_host:
+            try:
+                from .browser_tabs import active_tab_url
+
+                cur = active_tab_url(hwnd).lower()
+                if cur and want_host in cur:
+                    return True
+            except Exception:
+                pass
+        return False
+
+    for attempt in (1, 2):
+        _submit()
+        time.sleep(0.22 + min(0.55, 0.004 * len(target)))
+        end = time.monotonic() + (1.4 if attempt == 1 else 1.8)
+        while time.monotonic() < end:
+            if _changed():
+                return True
+            time.sleep(0.06)
+        if attempt == 1 and not focus_window(hwnd):
+            return False
     return True
 
 

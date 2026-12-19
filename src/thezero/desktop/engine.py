@@ -78,51 +78,10 @@ def _active_window_app() -> str:
     """Return a best-effort app name for the current foreground window on Windows."""
     if sys.platform != "win32":
         return ""
-    import ctypes
-    from ctypes import wintypes
+    from ..capture.scene import _win32_foreground_details
 
-    user32 = ctypes.windll.user32
-    kernel32 = ctypes.windll.kernel32
-    hwnd = user32.GetForegroundWindow()
-    if not hwnd:
-        return ""
-
-    pid = wintypes.DWORD(0)
-    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-    exe = ""
-    if pid.value:
-        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid.value)
-        if handle:
-            try:
-                buf = ctypes.create_unicode_buffer(512)
-                size = wintypes.DWORD(len(buf))
-                if kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
-                    exe = Path(buf.value).name.lower()
-            finally:
-                kernel32.CloseHandle(handle)
-
-    exe_map = {
-        "msedge.exe": "Microsoft Edge",
-        "chrome.exe": "Google Chrome",
-        "firefox.exe": "Firefox",
-        "brave.exe": "Brave Browser",
-        "arc.exe": "Arc",
-        "notepad.exe": "Notepad",
-        "explorer.exe": "File Explorer",
-        "code.exe": "Visual Studio Code",
-    }
-    if exe in exe_map:
-        return exe_map[exe]
-
-    length = user32.GetWindowTextLengthW(hwnd)
-    if length > 0:
-        title_buf = ctypes.create_unicode_buffer(length + 1)
-        user32.GetWindowTextW(hwnd, title_buf, length + 1)
-        title = title_buf.value.strip()
-        if title:
-            return title
-    return exe
+    _hwnd, _pid, app_name, title, _cls = _win32_foreground_details()
+    return app_name or title
 
 
 def _cursor_xy() -> tuple[int, int] | None:
@@ -490,6 +449,9 @@ class DesktopRunner:
 
         self.shortcuts = ShortcutStore(_secrets._state_dir() / "shortcuts.sqlite")
         self.memory_store = MemoryStore(_secrets._state_dir() / "memories.sqlite")
+        from ..context_tracker import ActionHistory
+
+        self.history = ActionHistory()
         self.reminders = ReminderStore(
             _secrets._state_dir() / "reminders.sqlite",
             on_fire=self._on_reminder_fire,
@@ -1270,6 +1232,8 @@ class DesktopRunner:
         decider = get_decider(cfg.decider, cfg)
         backend = (WindowsBackend() if sys.platform == "win32" else DryRunBackend()) if live else DryRunBackend()
         executor = Executor(backend, clock, killswitch, live=live)
+        if live and sys.platform == "win32" and getattr(self, "_ink", None) is not None:
+            executor.on_highlight = lambda verb, args: self._ink.draw(verb, args, ttl_s=1.2)
 
         async def _confirm(cmd: Command, verdict: Verdict) -> bool:
             prompt = f"{describe_command(cmd)} ({verdict.reason})"
@@ -1290,20 +1254,21 @@ class DesktopRunner:
         try:
             for line in lines:
                 cmd = parse_line(line)
-                before_snap = self.scene.observe(None, refresh_uia=False).current if live else None
+                cur_frame = self._warm_ring.newest() if self._warm_ring is not None else None
+                before_snap = (await asyncio.to_thread(self.scene.observe, cur_frame, refresh_uia=False)).current if live else None
                 if live:
                     dup, _prev, dup_reason = self.ledger.is_duplicate(cmd, scene=before_snap)
                     if dup:
                         rec = self.ledger.begin(cmd, task_id="instant", scene=before_snap)
                         self.ledger.mark_skipped_duplicate(rec, dup_reason)
                         return True, f"Already open: {dup_reason}"
-                verdict = await gate.assess(cmd, None, utterance)
+                verdict = await gate.assess(cmd, cur_frame, utterance)
                 fin = await gate.finalize(cmd, verdict)
                 if fin.action != "allow":
                     return False, f"Blocked: {fin.reason or 'denied'}"
                 rec = self.ledger.begin(cmd, task_id="instant", scene=before_snap)
                 t0 = time.perf_counter()
-                res = await executor.execute(cmd, None)
+                res = await executor.execute(cmd, cur_frame)
                 self.ledger.mark_executed(
                     rec,
                     result=res.opened_app or "ok",
@@ -1527,6 +1492,8 @@ class DesktopRunner:
                             recent_names=self.recent_names,
                             memory_store=self.memory_store,
                             reminder_store=self.reminders,
+                            history=self.history,
+                            shortcut_store=self.shortcuts,
                             allow_screen_click=False,
                         )
                     except Exception:
@@ -1567,6 +1534,8 @@ class DesktopRunner:
                             recent_names=self.recent_names,
                             memory_store=self.memory_store,
                             reminder_store=self.reminders,
+                            history=self.history,
+                            shortcut_store=self.shortcuts,
                             allow_screen_click=False,
                         )
                     except Exception:
@@ -1590,6 +1559,8 @@ class DesktopRunner:
                     recent_names=self.recent_names,
                     memory_store=self.memory_store,
                     reminder_store=self.reminders,
+                    history=self.history,
+                    shortcut_store=self.shortcuts,
                     allow_screen_click=True,
                 )
             except Exception:
@@ -1676,6 +1647,8 @@ class DesktopRunner:
         decider = get_decider(cfg.decider, cfg)
         backend = (WindowsBackend() if sys.platform == "win32" else DryRunBackend()) if live else DryRunBackend()
         executor = Executor(backend, clock, killswitch, live=live)
+        if live and sys.platform == "win32" and getattr(self, "_ink", None) is not None:
+            executor.on_highlight = lambda verb, args: self._ink.draw(verb, args, ttl_s=1.2)
 
         runs_dir = Path(cfg.data_dir) / "runs"
         tele = Telemetry(runs_dir, clock)

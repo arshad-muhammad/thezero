@@ -149,6 +149,11 @@ WINDOWS_OPEN_COMMAND_LINE = (
     'move_window "app" "pos"   (move/swap window: move_window "YouTube" "top right")\n'
     'calc "expr"               (open Calculator and compute arithmetic: calc "30 + 44")\n'
     'open_file "name"          (open the newest matching local file from Desktop/Documents/Downloads)\n'
+    'read_file "path"          (read a text file under your home folder, no GUI needed)\n'
+    'write_file "path" "text"  (create/write a file directly under your home folder, skip Notepad Save-As)\n'
+    'list_dir "folder"         (list a folder like "Downloads" or "Desktop")\n'
+    'clipboard_get             (read clipboard text)\n'
+    'clipboard_set "text"      (set clipboard text instantly)\n'
 )
 
 # Background mode acts inside one app at a time without the user's focus or

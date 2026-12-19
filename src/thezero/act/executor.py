@@ -44,6 +44,7 @@ class Executor:
         # button went down: release_all lets go there.
         self.pointer: tuple[float, float] | None = None
         self.pressed_at: tuple[float, float] | None = None
+        self.on_highlight: Callable[[str, dict], None] | None = None
 
     async def execute(self, cmd: Command, frame: Frame | None) -> ExecResult:
         res = ExecResult(cmd)
@@ -119,11 +120,23 @@ class Executor:
         if cmd.verb == "copy" and self.live:
             res.error = "copy needs the TheZero app client"
             return res
-        if cmd.verb in {"new_tab", "switch_tab", "tile", "move_window", "calc", "open_file"}:
+        if cmd.verb in {
+            "new_tab",
+            "switch_tab",
+            "tile",
+            "move_window",
+            "calc",
+            "open_file",
+            "read_file",
+            "write_file",
+            "list_dir",
+            "clipboard_get",
+            "clipboard_set",
+        }:
             if not self.live:
                 res.posted_t = self.clock.now()
                 return res
-            if sys.platform != "win32":
+            if sys.platform != "win32" and cmd.verb not in {"read_file", "write_file", "list_dir"}:
                 res.error = f"{cmd.verb} is only supported on Windows"
                 return res
             try:
@@ -214,6 +227,61 @@ class Executor:
                 res.error = str(out.get("error") or f"could not open file {name!r}")
             else:
                 res.opened_app = str(out.get("name") or name)
+            return
+        if v == "clipboard_get":
+            val = await asyncio.to_thread(windows_layout.get_clipboard)
+            res.opened_app = (val or "")[:2000]
+            return
+        if v == "clipboard_set":
+            val = str(cmd.args.get("text") or "")
+            ok = await asyncio.to_thread(windows_layout.set_clipboard, val)
+            if not ok:
+                res.error = "could not write to clipboard"
+            else:
+                res.opened_app = f"copied {len(val)} chars"
+            return
+        if v in {"read_file", "write_file", "list_dir"}:
+            from pathlib import Path
+
+            def _resolve_safe_path(raw_path: str) -> Path:
+                home = Path.home().resolve()
+                p = Path(raw_path).expanduser()
+                if not p.is_absolute():
+                    p = home / p
+                resolved = p.resolve()
+                if home not in resolved.parents and resolved != home:
+                    raise PermissionError("file access is restricted to your home folder")
+                low_parts = {part.lower() for part in resolved.parts}
+                if low_parts & {".ssh", ".aws", ".gnupg"} or resolved.name.lower() in {".env", "secrets.json", "keys.json"}:
+                    raise PermissionError(f"refused sensitive path {resolved.name!r}")
+                return resolved
+
+            if v == "read_file":
+                target = str(cmd.args.get("text") or "").strip()
+                path = await asyncio.to_thread(_resolve_safe_path, target)
+                if not path.is_file():
+                    res.error = f"file not found: {target}"
+                    return
+                res.opened_app = await asyncio.to_thread(lambda: path.read_text(encoding="utf-8", errors="replace")[:16000])
+                return
+            if v == "write_file":
+                target = str(cmd.args.get("path") or "").strip()
+                content = str(cmd.args.get("content") or "")
+                path = await asyncio.to_thread(_resolve_safe_path, target)
+                await asyncio.to_thread(lambda: (path.parent.mkdir(parents=True, exist_ok=True), path.write_text(content, encoding="utf-8")))
+                res.opened_app = str(path)
+                return
+            if v == "list_dir":
+                target = str(cmd.args.get("text") or "Downloads").strip()
+                known = {"downloads": "Downloads", "documents": "Documents", "desktop": "Desktop", "pictures": "Pictures", "videos": "Videos", "music": "Music"}
+                mapped = known.get(target.lower(), target)
+                path = await asyncio.to_thread(_resolve_safe_path, mapped)
+                if not path.is_dir():
+                    res.error = f"folder not found: {target}"
+                    return
+                items = await asyncio.to_thread(lambda: sorted(p.name for p in path.iterdir())[:60])
+                res.opened_app = ", ".join(items)
+                return
 
     async def _post_events(self, res: ExecResult) -> None:
         prev: OSEvent | None = None
@@ -228,6 +296,11 @@ class Executor:
                 await asyncio.sleep(ev.ms / 1000.0)
                 continue
             if self.live and prev is not None and prev.kind == "mouse_move" and ev.kind == "mouse_down":
+                if self.on_highlight is not None and ev.x is not None and ev.y is not None:
+                    try:
+                        self.on_highlight("circle", {"x": int(ev.x), "y": int(ev.y), "r": 22})
+                    except Exception:
+                        pass
                 await asyncio.sleep(0.015)  # let the target see hover before the press
             if self.killswitch.stopped:
                 res.error = "stopped by kill switch"

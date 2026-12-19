@@ -71,6 +71,11 @@ VERBS = {
     "move_window",
     "calc",
     "open_file",
+    "read_file",
+    "write_file",
+    "list_dir",
+    "clipboard_get",
+    "clipboard_set",
 } | INK_VERBS
 VERB_ALIASES = {
     "doubleclick": "double",
@@ -91,8 +96,20 @@ VERB_ALIASES = {
 # Element commands (internal verbs; the wire line is `press #N`, `type #N "..."`,
 # `focus #N`). They act on an accessibility element by its id in the table.
 ELEMENT_VERBS = {"el_press", "el_type", "el_focus"}
-NATIVE_VERBS = {"new_tab", "switch_tab", "tile", "move_window", "calc", "open_file"}
-MUTATING = {"click", "double", "drag", "type", "press", "hold", "scroll", "open", "copy"} | ELEMENT_VERBS | NATIVE_VERBS
+NATIVE_VERBS = {
+    "new_tab",
+    "switch_tab",
+    "tile",
+    "move_window",
+    "calc",
+    "open_file",
+    "read_file",
+    "write_file",
+    "list_dir",
+    "clipboard_get",
+    "clipboard_set",
+}
+MUTATING = {"click", "double", "drag", "type", "press", "hold", "scroll", "open", "copy"} | ELEMENT_VERBS | (NATIVE_VERBS - {"read_file", "list_dir", "clipboard_get"})
 POINTER = {"move", "click", "double", "drag", "scroll", "inspect"}
 # Mouse drawing in one turn, enforced by the brain where lines run (not only
 # said in the prompt): at most this many strokes (a `drag` line, or a `hold
@@ -114,7 +131,7 @@ COORD_VERBS = POINTER | {"point_at", "circle", "arrow", "highlight", "copy"}
 # refused in code (brain and client), so a verb added later is refused until
 # it is listed here.
 GUIDE_VERBS = {"say", "done", "note", "task", "wait", "inspect"} | SHOW_VERBS
-STRING_VERBS = {"type", "say", "done", "note", "point", "open", "switch_tab", "calc", "open_file"}
+STRING_VERBS = {"type", "say", "done", "note", "point", "open", "switch_tab", "calc", "open_file", "read_file", "list_dir", "clipboard_set"}
 MAX_WAIT_MS = 10_000
 MIN_COPY_PX = 8  # copy X Y W H: smaller than this is a slip, not a picture
 MAX_TYPE_CHARS = 2_000
@@ -423,6 +440,18 @@ def parse_line(
 
     if verb == "new_tab":
         return Command("new_tab", {}, raw, index)
+
+    if verb == "clipboard_get":
+        return Command("clipboard_get", {}, raw, index)
+
+    if verb == "write_file":
+        qm = re.match(r'^"((?:[^"\\]|\\.)+)"\s+"((?:[^"\\]|\\.)*)"$', rest.strip(), re.S)
+        if not qm:
+            return bad('write_file needs "path" "content"')
+        content = qm.group(2).replace("\\n", "\n").replace("\\t", "\t").replace('\\"', '"').replace("\\\\", "\\")
+        if len(content) > 65_536:
+            return bad("write_file content too large (max 64KB)")
+        return Command("write_file", {"path": qm.group(1), "content": content}, raw, index)
 
     if verb == "tile":
         if rest.strip().isdigit():

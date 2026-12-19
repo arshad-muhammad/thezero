@@ -387,12 +387,14 @@ def classify(clause: str, *, allow_app_load: bool = True) -> dict[str, Any]:
             name = re.sub(r"\s+(?:window|tab|browser)$", "", mv.group(1).strip(), flags=re.I)
             return {"kind": "move", "name": name, "region": region, "label": f"{_nice(name)} to the {region}"}
 
-    # Calculator math inside a clause (including "search 30 plus 44" split from "open calculator and ...")
+    # Calculator math inside a clause (including "search 30 plus 44" or bare "multiply 23 by 7")
     expr = _extract_calc_expr(c)
     if not expr:
         math_m = _MATH_VERB.match(c)
         if math_m:
             expr = app_launch.math_expr(math_m.group(1)) or app_launch.calc_expr(math_m.group(1))
+        elif re.match(r"^(?:please\s+)?(?:multiply|subtract|divide|add|sum|calculate|compute|work out)\b", c, re.I):
+            expr = app_launch.calc_expr(c)
     if expr and (
         "calc" in c.lower()
         or re.match(r"^(?:please\s+)?(?:calculate|compute|work out|search|type|do|enter|add|sum|multiply|subtract|divide)\b", c, re.I)
@@ -436,7 +438,7 @@ def classify(clause: str, *, allow_app_load: bool = True) -> dict[str, Any]:
     low_chunk = app_launch._norm(chunk).removesuffix(" folder").strip()
     if low_chunk in app_launch.FOLDERS or app_launch.find(chunk, allow_load=allow_app_load):
         return {"kind": "app", "name": chunk, "clause": clause, "label": _nice(chunk)}
-    if low_chunk in app_launch.ALIASES:
+    if low_chunk in app_launch.ALIASES or low_chunk in app_launch.ALIASES.values():
         return {"kind": "app", "name": chunk, "clause": clause, "label": _nice(chunk)}
     return {"kind": "unknown", "label": clause}
 
@@ -950,6 +952,78 @@ def _handle_memory(text: str, memory_store: Any | None) -> str | None:
     return None
 
 
+_FOLLOWUP_MOVE = re.compile(
+    r"^(?:please\s+)?(?:move|put|place|snap|shift|send)\s+(?:that|it|this|the\s+last\s+(?:one|window))\s+(?:to|on|in|into|at)\s+(?:the\s+)?(.+?)[.!]*$",
+    re.I,
+)
+_FOLLOWUP_SEARCH_ON = re.compile(
+    r"^(?:please\s+)?search\s+(?:that|it|this|for\s+that)\s+(?:on|in)\s+(youtube|google|maps|google maps|amazon|flipkart|spotify|github)(?:\s+instead)?[.!]*$",
+    re.I,
+)
+_FOLLOWUP_AGAIN = re.compile(
+    r"^(?:please\s+)?(?:open|do|run)\s+(?:that|it)\s+again[.!]*$",
+    re.I,
+)
+
+
+async def _handle_followup(text: str, history: Any | None) -> str | None:
+    if history is None:
+        return None
+    clean = strip_wake(text).strip()
+
+    m = _FOLLOWUP_MOVE.match(clean)
+    if m:
+        region = windows_layout.region_of(m.group(1))
+        ev = history.last_window_target()
+        if region and ev is not None:
+            hwnd = ev.hwnd if (ev.hwnd and windows_layout._is_valid_window(ev.hwnd)) else 0
+            if not hwnd and ev.target:
+                hwnd = await asyncio.to_thread(windows_layout.find_by_title, ev.target, 1.0)
+            if hwnd and await asyncio.to_thread(windows_layout.move_to, hwnd, region):
+                history.record("move", target=ev.target, hwnd=hwnd, region=region, command=clean)
+                return f"Moved {ev.target or 'window'} to the {region}."
+            return f"Could not find {ev.target or 'that window'} to move."
+
+    m = _FOLLOWUP_SEARCH_ON.match(clean)
+    if m:
+        site = m.group(1).lower()
+        q = history.last_search_query()
+        if q and site in SEARCH_URL:
+            url = SEARCH_URL[site].format(q=quote_plus(q))
+            ok, err, hwnds = await _open_web([url], prefer_active=False)
+            if ok:
+                history.record("search", target=site, query=q, url=url, hwnd=hwnds[0] if hwnds else 0, command=f"search {q} on {site}")
+                return f"Searching {q} on {_nice(site)}."
+            return err or f"Could not search {q} on {_nice(site)}."
+
+    if _FOLLOWUP_AGAIN.match(clean):
+        prev = history.last_open_command()
+        if prev and prev.lower() != clean.lower():
+            return await try_handle_fast(prev, live=True, provider=None, allow_screen_click=False)
+
+    return None
+
+
+def _learn_parameterized(text: str, shortcut_store: Any | None) -> None:
+    if shortcut_store is None:
+        return
+    clean = strip_wake(text).strip()
+    m = _SEARCH.match(clean)
+    if m and m.group(1).strip():
+        what = m.group(1).strip()
+        site = (m.group(2) or "google").lower()
+        if site == "google":
+            shortcut_store.learn(clean, intent="fast_cmd", slots={"cmd": "search for {q}"}, query=what, confidence=0.92)
+        else:
+            shortcut_store.learn(clean, intent="fast_cmd", slots={"cmd": f"search {{q}} on {site}"}, query=what, confidence=0.92)
+        return
+    mp = _PLAY.match(clean)
+    if mp and mp.group(1).strip():
+        what = mp.group(1).strip()
+        site = (mp.group(2) or "youtube").lower()
+        shortcut_store.learn(clean, intent="fast_cmd", slots={"cmd": f"play {{q}} on {site}"}, query=what, confidence=0.92)
+
+
 async def try_handle_fast(
     text: str,
     *,
@@ -958,6 +1032,8 @@ async def try_handle_fast(
     recent_names: RecentNames | None = None,
     memory_store: Any | None = None,
     reminder_store: Any | None = None,
+    history: Any | None = None,
+    shortcut_store: Any | None = None,
     allow_screen_click: bool = True,
 ) -> str | None:
     """Try fast deterministic/lightweight execution before the full Vision Brain loop.
@@ -978,6 +1054,11 @@ async def try_handle_fast(
 
     if sys.platform != "win32" or not live:
         return None
+
+    # 0.5 Context follow-ups ("put that on the left", "search that on youtube instead", "open it again")
+    fu_reply = await _handle_followup(raw, history)
+    if fu_reply is not None:
+        return fu_reply
 
     # 1. Tiling intents & follow-ups ("open 4 browsers", "top left YouTube")
     tiled = await tile_intent.try_handle(raw, live=live)
@@ -1002,6 +1083,17 @@ async def try_handle_fast(
     # 3. Chained spoken commands (no LLM!)
     chained = await _handle_chain(raw)
     if chained is not None:
+        if history is not None:
+            clauses = split(raw)
+            parsed = [classify(c, allow_app_load=False) for c in clauses]
+            for p in parsed:
+                if p["kind"] == "web" and p.get("is_search"):
+                    ms = _SEARCH.match(clauses[0]) if len(clauses) == 1 else None
+                    q = ms.group(1).strip() if ms else p["label"].split(" on ")[0]
+                    history.record("search", target=p["label"], query=q, url=p["urls"][0], hwnd=windows_layout.LAST_BROWSER_HWND, command=raw)
+                elif p["kind"] in {"browser", "web", "app"}:
+                    history.record(p["kind"], target=p["label"], hwnd=windows_layout.LAST_BROWSER_HWND if p["kind"] in {"browser", "web"} else 0, command=raw)
+        _learn_parameterized(raw, shortcut_store)
         return chained
 
     # 4. Single "open <installed app>" (Win32 + UWP/Store via StartApps cache)
@@ -1018,6 +1110,8 @@ async def try_handle_fast(
         ):
             out = await asyncio.to_thread(app_launch.open_app, target)
             if out.get("status") == "opened":
+                if history is not None:
+                    history.record("app", target=str(out.get("app") or target), hwnd=int(out.get("hwnd") or 0), command=raw)
                 return f"Opening {out.get('app', target)}."
 
     # 5. Two-stage vision screen click ("click the first video", "open the second one")

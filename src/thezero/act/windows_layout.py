@@ -192,6 +192,10 @@ VK_MAP = {
     "plus": 0xBB,
     "minus": 0xBD,
     "zero": 0x30,
+    "media_next": 0xB0,
+    "media_prev": 0xB1,
+    "media_stop": 0xB2,
+    "media_play_pause": 0xB3,
 }
 
 LAST_TILED: list[int] = []

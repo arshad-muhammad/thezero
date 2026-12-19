@@ -484,12 +484,27 @@ class DesktopRunner:
 
         self.recent_names = RecentNames(_secrets._state_dir() / "recent_names.json")
         from ..memory_store import MemoryStore
+        from ..reminders import ReminderStore
         from ..shortcuts import ShortcutStore
         from .ink import HighlightOverlay
 
         self.shortcuts = ShortcutStore(_secrets._state_dir() / "shortcuts.sqlite")
         self.memory_store = MemoryStore(_secrets._state_dir() / "memories.sqlite")
+        self.reminders = ReminderStore(
+            _secrets._state_dir() / "reminders.sqlite",
+            on_fire=self._on_reminder_fire,
+        ).start()
         self._ink = HighlightOverlay()
+        self._perf: dict[str, Any] = {
+            "fast_count": 0,
+            "fast_ms_total": 0.0,
+            "shortcut_count": 0,
+            "compound_count": 0,
+            "brain_count": 0,
+            "brain_ms_total": 0.0,
+            "last_route": "idle",
+            "last_ms": 0.0,
+        }
         if sys.platform == "win32":
             try:
                 from ..act import app_launch
@@ -564,8 +579,33 @@ class DesktopRunner:
         with self._sub_lock:
             self._subscribers = [s for s in self._subscribers if s is not cb]
 
+    def _on_reminder_fire(self, _rid: str, text: str) -> None:
+        msg = f"Reminder: {text}"
+        self._emit_answer(msg)
+        self._emit_state("done", msg[:80])
+        self._speak_text(msg)
+
+    def _record_perf(self, route: str, ms: float) -> None:
+        self._perf["last_route"] = route
+        self._perf["last_ms"] = round(max(0.0, ms), 1)
+        if route == "fast":
+            self._perf["fast_count"] += 1
+            self._perf["fast_ms_total"] += ms
+        elif route == "shortcut":
+            self._perf["shortcut_count"] += 1
+            self._perf["fast_count"] += 1
+            self._perf["fast_ms_total"] += ms
+        elif route == "compound":
+            self._perf["compound_count"] += 1
+        elif route == "brain":
+            self._perf["brain_count"] += 1
+            self._perf["brain_ms_total"] += ms
+
     def snapshot(self) -> dict[str, Any]:
         last_scene = self.scene.last
+        fast_n = int(self._perf["fast_count"])
+        brain_n = int(self._perf["brain_count"])
+        sc_stats = self.shortcuts.stats()
         return {
             "state": self._last_state[0],
             "detail": self._last_state[1],
@@ -580,6 +620,17 @@ class DesktopRunner:
                 "uia_ms": last_scene.uia_ms if last_scene else 0.0,
                 "capture_ms": last_scene.capture_ms if last_scene else 0.0,
                 "ocr_ms": last_scene.ocr_ms if last_scene else 0.0,
+                "fast_count": fast_n,
+                "fast_avg_ms": round(self._perf["fast_ms_total"] / max(1, fast_n), 1) if fast_n else 0.0,
+                "brain_count": brain_n,
+                "brain_avg_ms": round(self._perf["brain_ms_total"] / max(1, brain_n), 1) if brain_n else 0.0,
+                "compound_count": int(self._perf["compound_count"]),
+                "shortcut_templates": sc_stats["templates"],
+                "shortcut_hits": sc_stats["hits"],
+                "memories_count": len(self.memory_store.list_active(limit=200)),
+                "reminders_pending": len(self.reminders.list_pending(limit=200)),
+                "last_route": self._perf["last_route"],
+                "last_ms": self._perf["last_ms"],
                 **process_resource_usage(),
             },
         }
@@ -1309,6 +1360,8 @@ class DesktopRunner:
     def shutdown(self) -> None:
         self.stop_voice_session()
         self.stop()
+        if getattr(self, "reminders", None) is not None:
+            self.reminders.stop()
         if getattr(self, "_ink", None) is not None:
             self._ink.close()
         loop, self._loop = self._loop, None
@@ -1465,6 +1518,7 @@ class DesktopRunner:
                 if live and sys.platform == "win32":
                     from .. import chainer
 
+                    t_fast0 = time.perf_counter()
                     try:
                         fast_reply = await chainer.try_handle_fast(
                             raw_request,
@@ -1472,11 +1526,13 @@ class DesktopRunner:
                             provider=None,
                             recent_names=self.recent_names,
                             memory_store=self.memory_store,
+                            reminder_store=self.reminders,
                             allow_screen_click=False,
                         )
                     except Exception:
                         fast_reply = None
                     if fast_reply is not None:
+                        self._record_perf("fast", (time.perf_counter() - t_fast0) * 1000.0)
                         self.memory.add_assistant(fast_reply, action="fast")
                         self._emit_answer(fast_reply)
                         self._task_state = "done"
@@ -1496,6 +1552,7 @@ class DesktopRunner:
             from .. import chainer
 
             # Learned shortcut replay (<1 ms) when the exact template shape was learned before
+            t_sc0 = time.perf_counter()
             hit = self.shortcuts.match(raw_request)
             if hit is not None and hit.get("intent") == "fast_cmd":
                 replay_cmd = str((hit.get("slots") or {}).get("cmd") or "").strip()
@@ -1509,11 +1566,13 @@ class DesktopRunner:
                             provider=None,
                             recent_names=self.recent_names,
                             memory_store=self.memory_store,
+                            reminder_store=self.reminders,
                             allow_screen_click=False,
                         )
                     except Exception:
                         replay_reply = None
                     if replay_reply is not None:
+                        self._record_perf("shortcut", (time.perf_counter() - t_sc0) * 1000.0)
                         self.memory.add_assistant(replay_reply, action="shortcut")
                         self._emit_answer(replay_reply)
                         self._task_state = "done"
@@ -1522,6 +1581,7 @@ class DesktopRunner:
                         return
 
             fast_provider = get_provider(cfg.provider, cfg)
+            t_fast0 = time.perf_counter()
             try:
                 fast_reply = await chainer.try_handle_fast(
                     raw_request,
@@ -1529,11 +1589,13 @@ class DesktopRunner:
                     provider=fast_provider,
                     recent_names=self.recent_names,
                     memory_store=self.memory_store,
+                    reminder_store=self.reminders,
                     allow_screen_click=True,
                 )
             except Exception:
                 fast_reply = None
             if fast_reply is not None:
+                self._record_perf("fast", (time.perf_counter() - t_fast0) * 1000.0)
                 self.memory.add_assistant(fast_reply, action="fast")
                 self._emit_answer(fast_reply)
                 self._task_state = "done"
@@ -1542,6 +1604,8 @@ class DesktopRunner:
                 return
 
             if chainer.looks_compound(raw_request):
+                t_cmp0 = time.perf_counter()
+
                 async def _handle_sub(sub_cmd: str) -> str | None:
                     return await chainer.try_handle_fast(
                         sub_cmd,
@@ -1549,6 +1613,7 @@ class DesktopRunner:
                         provider=fast_provider,
                         recent_names=self.recent_names,
                         memory_store=self.memory_store,
+                        reminder_store=self.reminders,
                         allow_screen_click=True,
                     )
 
@@ -1561,6 +1626,7 @@ class DesktopRunner:
                 except Exception:
                     compound_reply = None
                 if compound_reply is not None:
+                    self._record_perf("compound", (time.perf_counter() - t_cmp0) * 1000.0)
                     self.memory.add_assistant(compound_reply, action="compound")
                     self._emit_answer(compound_reply)
                     self._task_state = "done"
@@ -1753,11 +1819,26 @@ class DesktopRunner:
                 (await asyncio.to_thread(self.scene.observe, ring.newest(), refresh_uia=False)).current
             )
             self.memory.save()
+            t_brain0 = time.perf_counter()
             result = await brain.run(task_text)
+            self._record_perf("brain", (time.perf_counter() - t_brain0) * 1000.0)
             if gen is not None and gen != self._task_gen:
                 return
             if result.status == "done" and (rec := tasks.get(req.id)) and rec.status != "done":
                 tasks.done(req.id)
+            # Auto-learn reusable single-command native verbs resolved by Brain.
+            if result.status == "done" and getattr(brain, "confirmed", None):
+                clean_cmds = [c.split(" (", 1)[0].strip() for c in brain.confirmed if "(ok)" in c and "done " not in c]
+                if len(clean_cmds) == 1 and clean_cmds[0].startswith(("open ", "new_tab", "switch_tab ", "tile ", "move_window ", "calc ", "open_file ")):
+                    try:
+                        self.shortcuts.learn(
+                            raw_request,
+                            intent="fast_cmd",
+                            slots={"cmd": clean_cmds[0]},
+                            confidence=0.92,
+                        )
+                    except Exception:
+                        pass
             self.memory.task_context.status = result.status
             if result.summary:
                 self.memory.task_context.last_verified_result = result.summary

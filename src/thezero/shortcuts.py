@@ -129,6 +129,34 @@ class ShortcutStore:
             return {"intent": row["intent"], "slots": slots, "template": row["template"]}
         return None
 
+    def list_all(self, *, limit: int = 50) -> list[dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT id, template, intent, slots, hits, created_at FROM intent_shortcuts "
+                "ORDER BY hits DESC, created_at DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+            return [
+                {
+                    "id": str(r["id"]),
+                    "template": str(r["template"]),
+                    "intent": str(r["intent"]),
+                    "slots": json.loads(r["slots"] or "{}"),
+                    "hits": int(r["hits"] or 0),
+                    "created_at": float(r["created_at"] or 0.0),
+                }
+                for r in rows
+            ]
+
+    def delete(self, shortcut_id: str) -> int:
+        sid = (shortcut_id or "").strip()
+        if not sid:
+            return 0
+        with self._lock, self._connect() as conn:
+            cur = conn.execute("DELETE FROM intent_shortcuts WHERE id = ?", (sid,))
+            self._cache_count = -1
+            return int(cur.rowcount or 0)
+
     def stats(self) -> dict[str, int]:
         with self._lock, self._connect() as conn:
             row = conn.execute(

@@ -2216,22 +2216,26 @@ class Brain:
         if frame is None:
             return None
         last_rec = self.ledger.records[-1] if self.ledger.records else None
-        local_state = {
-            "screen_changed": bool(
-                self._changes_at_mutation is not None
-                and getattr(self.ring, "changes", self._changes_at_mutation) > self._changes_at_mutation
-            )
-            if self._last_mutating_cmd is not None
-            else None,
-            "verified": (
-                True
-                if (last_rec is not None and last_rec.verification_status == "passed")
-                else False
-                if (last_rec is not None and last_rec.verification_status == "failed")
-                else None
-            ),
-            "error": bool(last_rec is not None and last_rec.execution_status == "failed"),
-        }
+        local_state = (
+            None
+            if self.cfg.dry_run
+            else {
+                "screen_changed": bool(
+                    self._changes_at_mutation is not None
+                    and getattr(self.ring, "changes", self._changes_at_mutation) > self._changes_at_mutation
+                )
+                if self._last_mutating_cmd is not None
+                else None,
+                "verified": (
+                    True
+                    if (last_rec is not None and last_rec.verification_status == "passed")
+                    else False
+                    if (last_rec is not None and last_rec.verification_status == "failed")
+                    else None
+                ),
+                "error": bool(last_rec is not None and last_rec.execution_status == "failed"),
+            }
+        )
         answers = await self._decide(
             [dq.step_done()],
             text=f"Task: {self.task}\nExpected effect: {summary}" + await self._app_state(frame),

@@ -145,6 +145,15 @@ class MemoryStore:
                     conn.execute("DELETE FROM memories_fts WHERE id = ?", (rid,))
             return len(rows)
 
+    def list_active(self, *, limit: int = 50) -> list[dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT id, fact_key, content, category, source, valid_from FROM memories "
+                "WHERE status = 'active' AND invalid_at IS NULL ORDER BY valid_from DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
     def search(self, query: str, *, limit: int = 6) -> list[dict[str, Any]]:
         tokens = [w for w in re.findall(r"[a-zA-Z0-9]+", (query or "").lower()) if len(w) >= 2]
         with self._lock, self._connect() as conn:

@@ -824,11 +824,29 @@ _SWITCH_TAB = re.compile(
     r"^(?:please\s+)?(?:switch|go|jump|change)\s+(?:to\s+)?(?:the\s+|my\s+)?(.+?)\s+tab$",
     re.I,
 )
+_CLOSE_TAB = re.compile(
+    r"^(?:please\s+)?close\s+(?:the\s+|my\s+)?(.+?)\s+tab$",
+    re.I,
+)
 _LIST_TABS = re.compile(
     r"^(?:which|what)\s+(?:tabs?|pages?|url)\s+(?:are|is)\s+(?:open|active|showing)(?:\s+right now)?[?.!]*$"
     r"|^list\s+(?:my\s+|the\s+)?(?:open\s+)?tabs[?.!]*$",
     re.I,
 )
+_REMIND_LIST = re.compile(
+    r"^(?:list|show|what\s+are)\s+(?:my\s+|the\s+)?reminders[?.!]*$|^my\s+reminders[?.!]*$",
+    re.I,
+)
+_REMIND_CANCEL = re.compile(
+    r"^(?:please\s+)?(?:cancel|delete|remove)\s+(?:the\s+|my\s+)?reminder\s+(?:for\s+|to\s+|about\s+)?(.+?)[.!]*$",
+    re.I,
+)
+_GLOBAL_MEDIA: list[tuple[str, str, str]] = [
+    (r"(?:next|skip)\s+(?:song|track|music)", "Next track", "media_next"),
+    (r"(?:previous|prev|last)\s+(?:song|track|music)", "Previous track", "media_prev"),
+    (r"(?:pause|resume|play)\s+(?:the\s+)?(?:music|song|track|spotify)", "Play / pause music", "media_play_pause"),
+    (r"stop\s+(?:the\s+)?(?:music|song|track|spotify)", "Stopped music", "media_stop"),
+]
 _REMEMBER = re.compile(
     r"^(?:please\s+)?remember\s+(?:that\s+)?(.+?)[.!]*$",
     re.I,
@@ -849,6 +867,14 @@ async def _handle_browser_tabs(text: str) -> str | None:
     clean = strip_wake(text).strip()
     if _LIST_TABS.match(clean):
         return await asyncio.to_thread(browser_tabs.describe_tabs)
+    mc = _CLOSE_TAB.match(clean)
+    if mc:
+        query = mc.group(1).strip()
+        if query.lower() not in {"this", "that", "the", "current"}:
+            out = await asyncio.to_thread(browser_tabs.close_tab, query)
+            if out.get("ok"):
+                return f"Closed tab: {out.get('title', query)}."
+            return str(out.get("error") or f"Could not find a tab matching {query}.")
     m = _SWITCH_TAB.match(clean)
     if m:
         query = m.group(1).strip()
@@ -859,6 +885,40 @@ async def _handle_browser_tabs(text: str) -> str | None:
         if out.get("ok"):
             return f"Switched to {out.get('title', 'tab')}."
         return str(out.get("error") or f"Could not find a tab matching {query}.")
+    return None
+
+
+def _handle_reminders(text: str, reminder_store: Any | None) -> str | None:
+    if reminder_store is None:
+        return None
+    from .reminders import format_fire_time, parse_reminder
+
+    clean = strip_wake(text).strip()
+    if re.match(r"^(?:please\s+)?remind\s+me\b", clean, re.I):
+        parsed = parse_reminder(clean)
+        if parsed is None:
+            return "Tell me when—for example: 'remind me in 5 minutes to check email'."
+        msg, fire_at = parsed
+        reminder_store.add(msg, fire_at)
+        return f"Reminder set {format_fire_time(fire_at)}: {msg}."
+    if _REMIND_LIST.match(clean):
+        items = reminder_store.list_pending(limit=8)
+        if not items:
+            return "No pending reminders."
+        return "Reminders: " + "; ".join(f"{r['text']} ({format_fire_time(r['fire_at'])})" for r in items) + "."
+    mc = _REMIND_CANCEL.match(clean)
+    if mc:
+        removed = reminder_store.cancel(mc.group(1).strip())
+        return f"Cancelled {removed} reminder(s)." if removed else "No matching reminder found."
+    return None
+
+
+async def _handle_global_media(text: str) -> str | None:
+    t = _norm_clause(text)
+    for pat, label, vk_name in _GLOBAL_MEDIA:
+        if re.fullmatch(pat, t):
+            await asyncio.to_thread(windows_layout.send_key, vk_name)
+            return f"{label}."
     return None
 
 
@@ -897,6 +957,7 @@ async def try_handle_fast(
     provider: Any | None = None,
     recent_names: RecentNames | None = None,
     memory_store: Any | None = None,
+    reminder_store: Any | None = None,
     allow_screen_click: bool = True,
 ) -> str | None:
     """Try fast deterministic/lightweight execution before the full Vision Brain loop.
@@ -907,10 +968,13 @@ async def try_handle_fast(
     if not raw:
         return None
 
-    # 0. Persistent user memory commands work cross-platform and without an API key
+    # 0. Persistent user memory & reminders work cross-platform and without an API key
     mem_reply = _handle_memory(raw, memory_store)
     if mem_reply is not None:
         return mem_reply
+    rem_reply = _handle_reminders(raw, reminder_store)
+    if rem_reply is not None:
+        return rem_reply
 
     if sys.platform != "win32" or not live:
         return None
@@ -920,9 +984,10 @@ async def try_handle_fast(
     if tiled is not None:
         return tiled
 
-    # 2. Pure single-command helpers (including UIA browser tab switching & listing)
+    # 2. Pure single-command helpers (tabs, global media, video keys, calc, YouTube, typing, files)
     for fn in (
         lambda: _handle_browser_tabs(raw),
+        lambda: _handle_global_media(raw),
         lambda: _handle_media(raw),
         lambda: _handle_calc(raw),
         lambda: _handle_latest_video(raw, recent_names),

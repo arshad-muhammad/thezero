@@ -245,6 +245,34 @@ _DASHBOARD_HTML = """<!doctype html>
           <button class="btn btn-coral" onclick="runQuickTask()">Run Now</button>
         </div>
       </div>
+
+      <div class="card">
+        <h2>4. Brain Latency &amp; Routing</h2>
+        <div id="metricsBox" class="status" style="margin-top:8px; line-height:1.7;">Loading metrics...</div>
+      </div>
+
+      <div class="card">
+        <h2>5. Memories (FTS5)</h2>
+        <div class="row" style="margin-top:0;">
+          <input id="memInput" placeholder="e.g. My preferred browser is Chrome" />
+          <button class="btn btn-ghost" onclick="addMemory()">Save</button>
+        </div>
+        <div id="memList" class="status" style="margin-top:10px;"></div>
+      </div>
+
+      <div class="card">
+        <h2>6. Learned Shortcuts</h2>
+        <div id="shortcutList" class="status" style="margin-top:8px;">No learned shortcuts yet.</div>
+      </div>
+
+      <div class="card">
+        <h2>7. Reminders</h2>
+        <div class="row" style="margin-top:0;">
+          <input id="remInput" placeholder="e.g. remind me in 5 minutes to stretch" />
+          <button class="btn btn-ghost" onclick="addReminder()">Add</button>
+        </div>
+        <div id="remList" class="status" style="margin-top:10px;"></div>
+      </div>
     </div>
   </main>
 
@@ -282,6 +310,72 @@ _DASHBOARD_HTML = """<!doctype html>
       document.getElementById("confirmations").value = String(data.settings.confirmations === true);
       const saved = data.saved_vendors.length ? "Saved keys: " + data.saved_vendors.join(", ") : "No API keys saved yet.";
       document.getElementById("keyStatus").textContent = saved + (data.settings.account_email ? " · Account: " + data.settings.account_email : "");
+      refreshBrainPanels();
+    }
+
+    function esc(s) {
+      return String(s || "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+    }
+
+    async function refreshBrainPanels() {
+      try {
+        const [mRes, memRes, scRes, rRes] = await Promise.all([
+          fetch("/api/metrics"),
+          fetch("/api/memories"),
+          fetch("/api/shortcuts"),
+          fetch("/api/reminders"),
+        ]);
+        const metrics = await mRes.json();
+        const m = metrics.metrics || {};
+        document.getElementById("metricsBox").innerHTML =
+          "Fast-path: <b>" + (m.fast_count || 0) + "</b> (avg " + (m.fast_avg_ms || 0) + " ms)<br/>" +
+          "Vision Brain: <b>" + (m.brain_count || 0) + "</b> (avg " + (m.brain_avg_ms || 0) + " ms)<br/>" +
+          "Compound splits: <b>" + (m.compound_count || 0) + "</b> · Shortcuts: <b>" + (m.shortcut_templates || 0) + "</b> (" + (m.shortcut_hits || 0) + " hits)<br/>" +
+          "Memories: <b>" + (m.memories_count || 0) + "</b> · Pending reminders: <b>" + (m.reminders_pending || 0) + "</b><br/>" +
+          "Last route: <b>" + esc(m.last_route || "idle") + "</b> (" + (m.last_ms || 0) + " ms)";
+
+        const mems = (await memRes.json()).memories || [];
+        document.getElementById("memList").innerHTML = mems.length
+          ? mems.map(x => `<div style="display:flex;justify-content:space-between;gap:8px;margin-bottom:6px;"><span>${esc(x.content)}</span><button class="btn btn-ghost" style="padding:3px 8px;font-size:11px;" onclick="delMemory('${esc(x.id)}')">Forget</button></div>`).join("")
+          : "No saved memories yet.";
+
+        const scs = (await scRes.json()).shortcuts || [];
+        document.getElementById("shortcutList").innerHTML = scs.length
+          ? scs.map(x => `<div style="display:flex;justify-content:space-between;gap:8px;margin-bottom:6px;"><span><code>${esc(x.template)}</code> (${x.hits} hits)</span><button class="btn btn-ghost" style="padding:3px 8px;font-size:11px;" onclick="delShortcut('${esc(x.id)}')">Delete</button></div>`).join("")
+          : "No learned shortcuts yet.";
+
+        const rems = (await rRes.json()).reminders || [];
+        document.getElementById("remList").innerHTML = rems.length
+          ? rems.map(x => `<div style="display:flex;justify-content:space-between;gap:8px;margin-bottom:6px;"><span>${esc(x.text)} · <b>${esc(x.when || "")}</b></span><button class="btn btn-ghost" style="padding:3px 8px;font-size:11px;" onclick="delReminder('${esc(x.id)}')">Cancel</button></div>`).join("")
+          : "No pending reminders.";
+      } catch (e) {}
+    }
+
+    async function addMemory() {
+      const el = document.getElementById("memInput");
+      if (!el.value.trim()) return;
+      await fetch("/api/memories", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ content: el.value.trim() }) });
+      el.value = "";
+      refreshBrainPanels();
+    }
+    async function delMemory(id) {
+      await fetch("/api/memories/delete", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ id }) });
+      refreshBrainPanels();
+    }
+    async function delShortcut(id) {
+      await fetch("/api/shortcuts/delete", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ id }) });
+      refreshBrainPanels();
+    }
+    async function addReminder() {
+      const el = document.getElementById("remInput");
+      if (!el.value.trim()) return;
+      await fetch("/api/reminders", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ text: el.value.trim() }) });
+      el.value = "";
+      refreshBrainPanels();
+    }
+    async function delReminder(id) {
+      await fetch("/api/reminders/delete", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ id }) });
+      refreshBrainPanels();
     }
 
     async function saveConfig() {
@@ -416,6 +510,28 @@ def _make_handler(overlay: FloatingOverlay):
                     },
                 )
                 return
+            if path == "/api/metrics":
+                snap = overlay.runner.snapshot() if getattr(overlay, "runner", None) is not None else {}
+                self._json(200, {"ok": True, "metrics": snap.get("metrics", {})})
+                return
+            if path == "/api/memories":
+                runner = getattr(overlay, "runner", None)
+                items = runner.memory_store.list_active(limit=100) if (runner is not None and getattr(runner, "memory_store", None) is not None) else []
+                self._json(200, {"ok": True, "memories": items})
+                return
+            if path == "/api/shortcuts":
+                runner = getattr(overlay, "runner", None)
+                items = runner.shortcuts.list_all(limit=100) if (runner is not None and getattr(runner, "shortcuts", None) is not None) else []
+                self._json(200, {"ok": True, "shortcuts": items})
+                return
+            if path == "/api/reminders":
+                from ..reminders import format_fire_time
+
+                runner = getattr(overlay, "runner", None)
+                raw_items = runner.reminders.list_pending(limit=100) if (runner is not None and getattr(runner, "reminders", None) is not None) else []
+                items = [{**r, "when": format_fire_time(float(r["fire_at"]))} for r in raw_items]
+                self._json(200, {"ok": True, "reminders": items})
+                return
             if path == "/api/events":
                 runner = getattr(overlay, "runner", None)
                 if runner is None:
@@ -490,6 +606,59 @@ def _make_handler(overlay: FloatingOverlay):
                 cfg = load_config(None, {"provider": spec})
                 ok, detail = asyncio.run(_ping(spec, cfg))
                 self._json(200, {"ok": ok, "status": "ok" if ok else "fail", "message": f"{spec}: {detail}"})
+                return
+            if path == "/api/memories":
+                runner = getattr(overlay, "runner", None)
+                content = str(body.get("content") or "").strip()
+                if runner is None or not content:
+                    self._json(400, {"error": "content is required"})
+                    return
+                res = runner.memory_store.remember(
+                    content,
+                    fact_key=str(body.get("fact_key") or ""),
+                    category=str(body.get("category") or "fact"),
+                    source="user",
+                )
+                self._json(200, {"ok": True, "memory": res})
+                return
+            if path == "/api/memories/delete":
+                runner = getattr(overlay, "runner", None)
+                target = str(body.get("id") or body.get("key") or "").strip()
+                if runner is None or not target:
+                    self._json(400, {"error": "id is required"})
+                    return
+                self._json(200, {"ok": True, "deleted": runner.memory_store.forget(target)})
+                return
+            if path == "/api/shortcuts/delete":
+                runner = getattr(overlay, "runner", None)
+                sid = str(body.get("id") or "").strip()
+                if runner is None or not sid:
+                    self._json(400, {"error": "id is required"})
+                    return
+                self._json(200, {"ok": True, "deleted": runner.shortcuts.delete(sid)})
+                return
+            if path == "/api/reminders":
+                from ..reminders import parse_reminder
+
+                runner = getattr(overlay, "runner", None)
+                text = str(body.get("text") or "").strip()
+                if runner is None or not text:
+                    self._json(400, {"error": "text is required"})
+                    return
+                parsed = parse_reminder(text)
+                if parsed is None:
+                    self._json(400, {"error": "Include a time like 'in 5 minutes' or 'at 6:30 pm'"})
+                    return
+                msg, fire_at = parsed
+                self._json(200, {"ok": True, "reminder": runner.reminders.add(msg, fire_at)})
+                return
+            if path == "/api/reminders/delete":
+                runner = getattr(overlay, "runner", None)
+                rid = str(body.get("id") or "").strip()
+                if runner is None or not rid:
+                    self._json(400, {"error": "id is required"})
+                    return
+                self._json(200, {"ok": True, "deleted": runner.reminders.cancel(rid)})
                 return
             if path == "/api/overlay/run":
                 text = str(body.get("text") or "").strip()

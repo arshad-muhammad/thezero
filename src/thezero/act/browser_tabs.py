@@ -218,6 +218,18 @@ def switch_to_tab(query: str, hwnd: int = 0) -> dict[str, Any]:
     return {"ok": False, "error": f"Found tab {tab.title!r}, but could not activate it."}
 
 
+def close_tab(query: str, hwnd: int = 0) -> dict[str, Any]:
+    """Switch to the tab matching `query` and close it with `Ctrl+W`."""
+    if not windows_layout.available():
+        return {"ok": False, "error": "Closing tabs is only available on Windows."}
+    sw = switch_to_tab(query, hwnd)
+    if not sw.get("ok"):
+        return sw
+    time.sleep(0.08)
+    windows_layout.send_key("ctrl", "w")
+    return {"ok": True, "title": sw.get("title", ""), "hwnd": sw.get("hwnd", 0)}
+
+
 def describe_tabs(hwnd: int = 0, max_show: int = 8) -> str:
     """Short spoken/text summary of open tabs and active URL."""
     candidates = _browser_hwnds(hwnd)

@@ -17,7 +17,7 @@ from .voice import stt_failure_reason
 def is_local_spec(spec: str) -> bool:
     """True when an STT spec stays entirely on this machine."""
     vendor, _ = split_spec(spec or "")
-    return local_speech.is_local(spec or "") or vendor in {LOCAL_VENDOR, "fake"}
+    return local_speech.is_local(spec or "") or vendor in {LOCAL_VENDOR, "fake", "sapi", "windows-local"}
 
 _TRAILING_CONTINUATION = frozenset(
     {
@@ -147,13 +147,17 @@ class STTResult:
 
 
 def discover_local_stt(cfg: Config) -> STT | None:
-    """Return an installed, ready local STT backend if one exists on this machine."""
+    """Return the best ready local STT backend (installed ONNX first, else built-in Windows Speech)."""
     for model_spec in ("parakeet:v3", "canary:180m-flash", "whisper:small", "whisper:turbo"):
         try:
             if local_speech.problem(model_spec) is None and local_speech.installed(model_spec):
                 return make_stt(model_spec, cfg)
         except Exception:
             continue
+    from .windows_stt import WindowsOfflineSTT, available
+
+    if available():
+        return WindowsOfflineSTT()
     return None
 
 

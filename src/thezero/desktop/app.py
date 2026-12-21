@@ -8,6 +8,7 @@ import os
 import queue
 import shutil
 import subprocess
+import sys
 import threading
 import webbrowser
 from http import HTTPStatus
@@ -140,15 +141,16 @@ _DASHBOARD_HTML = """<!doctype html>
         <p class="sub">Pick any cloud or local model. Saved immediately.</p>
         <label for="vendor">Provider</label>
         <select id="vendor" onchange="syncDefaults()">
+          <option value="local">Local Offline (Zero Setup, No API Key)</option>
+          <option value="ollama">Ollama (Local Vision Model)</option>
           <option value="gemini">Google Gemini</option>
           <option value="openai">OpenAI</option>
           <option value="anthropic">Anthropic Claude</option>
           <option value="openrouter">OpenRouter</option>
           <option value="deepseek">DeepSeek</option>
-          <option value="ollama">Ollama (Local)</option>
         </select>
         <label for="model">Model ID</label>
-        <input id="model" value="gemini-3.1-flash-lite" />
+        <input id="model" value="offline" />
         <label for="apiKey">API Key (DPAPI-encrypted locally)</label>
         <input id="apiKey" type="password" placeholder="Paste key (leave blank to keep saved)" />
         <div class="row">
@@ -163,10 +165,11 @@ _DASHBOARD_HTML = """<!doctype html>
         <p class="sub">Choose how TheZero hears you and executes actions.</p>
         <label for="stt">Speech-to-Text</label>
         <select id="stt">
+          <option value="sapi:local">Built-in Windows Offline Speech (0 MB, Zero Setup)</option>
+          <option value="parakeet:v3">Parakeet v3 (Offline ONNX, Best Accuracy)</option>
+          <option value="whisper-local">Whisper Local (127.0.0.1:8178)</option>
           <option value="gemini:gemini-3.1-flash-lite">Gemini STT (uses Gemini key)</option>
           <option value="openai:gpt-4o-mini-transcribe">OpenAI Transcribe (uses OpenAI key)</option>
-          <option value="parakeet:v3">Parakeet v3 (Offline on this PC)</option>
-          <option value="whisper-local">Whisper Local (127.0.0.1:8178)</option>
         </select>
         <label for="voiceMode">Listening Mode</label>
         <select id="voiceMode">
@@ -289,12 +292,13 @@ _DASHBOARD_HTML = """<!doctype html>
 
   <script>
     const MODEL_DEFAULTS = {
+      local: "offline",
+      ollama: "thezero-brain",
       gemini: "gemini-3.1-flash-lite",
       openai: "gpt-6-luna",
       anthropic: "claude-haiku-5-5",
       openrouter: "google/gemini-3.1-flash-lite",
       deepseek: "deepseek-flash",
-      ollama: "qwen3-vl:8b",
     };
 
     function syncDefaults() {
@@ -305,10 +309,10 @@ _DASHBOARD_HTML = """<!doctype html>
     async function refresh() {
       const r = await fetch("/api/status");
       const data = await r.json();
-      const [v, m] = (data.settings.provider || "gemini:gemini-3.1-flash-lite").split(":", 2);
-      document.getElementById("vendor").value = v || "gemini";
+      const [v, m] = (data.settings.provider || "local:offline").split(":", 2);
+      document.getElementById("vendor").value = v || "local";
       document.getElementById("model").value = m || MODEL_DEFAULTS[v] || "";
-      document.getElementById("stt").value = data.settings.stt || "gemini:gemini-3.1-flash-lite";
+      document.getElementById("stt").value = data.settings.stt || "sapi:local";
       document.getElementById("voiceMode").value = data.settings.voice_mode || "continuous";
       document.getElementById("wakeWord").value = String(data.settings.wake_word !== false);
       document.getElementById("hotkey").value = data.settings.hotkey ?? "ctrl+space";
@@ -321,8 +325,8 @@ _DASHBOARD_HTML = """<!doctype html>
       document.getElementById("confirmations").value = String(data.settings.confirmations === true);
       document.getElementById("visibleCursor").value = String(data.settings.visible_cursor !== false);
       document.getElementById("cursorSpeed").value = data.settings.cursor_speed || "natural";
-      const saved = data.saved_vendors.length ? "Saved keys: " + data.saved_vendors.join(", ") : "No API keys saved yet.";
-      document.getElementById("keyStatus").textContent = saved + (data.settings.account_email ? " · Account: " + data.settings.account_email : "");
+      const saved = data.saved_vendors.length ? "Saved keys: " + data.saved_vendors.join(", ") : "100% Local Offline — no API key required.";
+      document.getElementById("keyStatus").textContent = (v === "local" ? "100% Local Offline — zero API keys or external servers needed." : saved) + (data.settings.account_email ? " · Account: " + data.settings.account_email : "");
       refreshBrainPanels();
     }
 
@@ -521,6 +525,11 @@ def _make_handler(overlay: FloatingOverlay):
                         "ok": True,
                         "settings": load_settings(),
                         "saved_vendors": sorted(load_keys().keys()),
+                        "local_capabilities": {
+                            "windows_stt": sys.platform == "win32",
+                            "winrt_ocr": sys.platform == "win32",
+                            "ollama_installed": shutil.which("ollama") is not None,
+                        },
                         "snapshot": snap,
                     },
                 )

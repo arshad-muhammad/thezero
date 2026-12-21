@@ -619,6 +619,82 @@ async def try_handle_ops(
             await asyncio.to_thread(windows_layout.paste_text, today, restore=True)
         return f"Typed date {today}."
 
+    # --- Hardware Controls: Brightness, Bluetooth, Wi-Fi (verified WinRT / WMI) ---
+    from .act import browser_tabs, hardware
+
+    if re.fullmatch(r"(?:get|show|what(?:'s|\s+is)(?:\s+(?:the|my))?)\s+(?:screen\s+)?brightness(?:\s+level)?", low):
+        res = await asyncio.to_thread(hardware.get_brightness)
+        return str(res.get("message") or res.get("error") or "Could not read brightness.")
+
+    m_bright = re.match(r"^set\s+(?:the\s+|my\s+)?(?:screen\s+)?brightness\s+(?:to\s+)?(\d{1,3})\s*(?:%|percent)?$", low)
+    if m_bright:
+        lvl = int(m_bright.group(1))
+        if not live:
+            return f"Would set brightness to {max(0, min(100, lvl))}%."
+        res = await asyncio.to_thread(hardware.set_brightness, lvl)
+        return str(res.get("message") or res.get("error") or "Could not set brightness.")
+
+    if re.fullmatch(r"(?:increase|raise|turn\s+up)\s+(?:the\s+)?(?:screen\s+)?brightness|brighten(?:\s+the)?\s+screen", low):
+        if not live:
+            return "Would increase brightness by 10%."
+        res = await asyncio.to_thread(hardware.change_brightness, 10)
+        return str(res.get("message") or res.get("error") or "Could not increase brightness.")
+
+    if re.fullmatch(r"(?:decrease|lower|turn\s+down)\s+(?:the\s+)?(?:screen\s+)?brightness|dim(?:\s+the)?\s+screen", low):
+        if not live:
+            return "Would decrease brightness by 10%."
+        res = await asyncio.to_thread(hardware.change_brightness, -10)
+        return str(res.get("message") or res.get("error") or "Could not decrease brightness.")
+
+    if re.fullmatch(r"(?:bluetooth\s+status|is\s+bluetooth\s+on|check\s+bluetooth)", low):
+        res = await asyncio.to_thread(hardware.get_bluetooth_status)
+        return str(res.get("message") or res.get("error") or "Could not check Bluetooth status.")
+    if re.fullmatch(r"(?:turn\s+on|enable)\s+bluetooth|turn\s+bluetooth\s+on", low):
+        if not live:
+            return "Would enable Bluetooth."
+        res = await asyncio.to_thread(hardware.set_bluetooth, True, on_confirm=on_confirm)
+        return str(res.get("message") or res.get("error") or "Could not enable Bluetooth.")
+    if re.fullmatch(r"(?:turn\s+off|disable)\s+bluetooth|turn\s+bluetooth\s+off", low):
+        if not live:
+            return "Would ask confirmation before turning off Bluetooth."
+        res = await asyncio.to_thread(hardware.set_bluetooth, False, on_confirm=on_confirm)
+        return str(res.get("message") or res.get("error") or "Could not disable Bluetooth.")
+
+    if re.fullmatch(r"(?:wi-?fi\s+status|is\s+wi-?fi\s+on|check\s+wi-?fi)", low):
+        res = await asyncio.to_thread(hardware.get_wifi_status)
+        return str(res.get("message") or res.get("error") or "Could not check Wi-Fi status.")
+    if re.fullmatch(r"(?:turn\s+on|enable)\s+wi-?fi|turn\s+wi-?fi\s+on", low):
+        if not live:
+            return "Would enable Wi-Fi."
+        res = await asyncio.to_thread(hardware.set_wifi, True, on_confirm=on_confirm)
+        return str(res.get("message") or res.get("error") or "Could not enable Wi-Fi.")
+    if re.fullmatch(r"(?:turn\s+off|disable)\s+wi-?fi|turn\s+wi-?fi\s+off", low):
+        if not live:
+            return "Would ask confirmation before turning off Wi-Fi."
+        res = await asyncio.to_thread(hardware.set_wifi, False, on_confirm=on_confirm)
+        return str(res.get("message") or res.get("error") or "Could not disable Wi-Fi.")
+
+    # --- Chrome Tab Operations: pin / unpin / mute / unmute / identify ---
+    if re.fullmatch(r"identify\s+(?:the\s+|my\s+)?(?:open\s+|chrome\s+)?tabs", low):
+        return await asyncio.to_thread(browser_tabs.describe_tabs)
+
+    m_tab_op = re.match(r"^(pin|unpin|mute|unmute)\s+(?:the\s+|my\s+)?(?:(.+?)\s+)?tab$", low)
+    if m_tab_op:
+        op_name = m_tab_op.group(1)
+        q = (m_tab_op.group(2) or "").strip()
+        if q in {"this", "that", "current", "active"}:
+            q = ""
+        if not live:
+            return f"Would {op_name} tab {q or 'current'}."
+        fn = {
+            "pin": browser_tabs.pin_tab,
+            "unpin": browser_tabs.unpin_tab,
+            "mute": browser_tabs.mute_tab,
+            "unmute": browser_tabs.unmute_tab,
+        }[op_name]
+        res = await asyncio.to_thread(fn, q)
+        return str(res.get("message") or res.get("error") or f"Could not {op_name} tab.")
+
     # --- E. Settings Deep-Links, Classic Tools, Quick Settings, Recording ---
     for key, (uri, label) in _SETTINGS_PAGES.items():
         if re.fullmatch(rf"(?:open\s+|turn\s+on\s+|show\s+)?{re.escape(key)}(?:\s+settings)?", low) and ("settings" in low or key in {"windows update", "installed apps", "default apps", "startup apps", "do not disturb"}):

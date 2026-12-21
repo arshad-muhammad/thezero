@@ -1643,3 +1643,104 @@ def glide_click(x: int, y: int, dur: float = 0.30, stop_check=None) -> bool:
         if stop_check is not None and stop_check():
             return False
         return _send_tagged_click()
+
+
+def _send_tagged_button(button: str = "left", count: int = 1) -> bool:
+    """Send tagged left/right/middle single or double click via SendInput."""
+    if _user32 is None:
+        return False
+    btn = (button or "left").strip().lower()
+    clicks = max(1, min(3, int(count)))
+    try:
+        from .windows import BUTTON_DOWN, BUTTON_UP, _mouse_input
+
+        down_flag = BUTTON_DOWN.get(btn, BUTTON_DOWN["left"])
+        up_flag = BUTTON_UP.get(btn, BUTTON_UP["left"])
+        for i in range(clicks):
+            sent = _call_send_input([_mouse_input(down_flag)])
+            time.sleep(0.03)
+            sent += _call_send_input([_mouse_input(up_flag)])
+            if sent != 2:
+                return False
+            if i + 1 < clicks:
+                time.sleep(0.06)
+        return True
+    except Exception:
+        return False
+
+
+def glide_click_button(
+    x: int,
+    y: int,
+    *,
+    button: str = "left",
+    count: int = 1,
+    dur: float | None = None,
+    stop_check=None,
+) -> bool:
+    """Smoothly glide to `(x, y)` and click `button` `count` times (tagged)."""
+    if _user32 is None:
+        return False
+    if not glide_cursor(x, y, dur=dur, stop_check=stop_check):
+        return False
+    with PhysicalPixels():
+        time.sleep(0.04)
+        if stop_check is not None and stop_check():
+            return False
+        return _send_tagged_button(button=button, count=count)
+
+
+def glide_double_click(x: int, y: int, dur: float | None = None, stop_check=None) -> bool:
+    return glide_click_button(x, y, button="left", count=2, dur=dur, stop_check=stop_check)
+
+
+def glide_right_click(x: int, y: int, dur: float | None = None, stop_check=None) -> bool:
+    return glide_click_button(x, y, button="right", count=1, dur=dur, stop_check=stop_check)
+
+
+def glide_hover(x: int, y: int, dur: float | None = None, stop_check=None) -> bool:
+    return glide_cursor(x, y, dur=dur, stop_check=stop_check)
+
+
+def glide_drag(
+    x1: int,
+    y1: int,
+    x2: int,
+    y2: int,
+    *,
+    button: str = "left",
+    dur: float = 0.35,
+    stop_check=None,
+) -> bool:
+    """Smoothly drag from `(x1, y1)` to `(x2, y2)`, always releasing the mouse button."""
+    if _user32 is None:
+        return False
+    if not glide_cursor(x1, y1, stop_check=stop_check):
+        return False
+    from .windows import BUTTON_DOWN, BUTTON_UP, _mouse_input
+
+    btn = (button or "left").strip().lower()
+    down_flag = BUTTON_DOWN.get(btn, BUTTON_DOWN["left"])
+    up_flag = BUTTON_UP.get(btn, BUTTON_UP["left"])
+    with PhysicalPixels():
+        if stop_check is not None and stop_check():
+            return False
+        if _call_send_input([_mouse_input(down_flag)]) != 1:
+            return False
+        try:
+            time.sleep(0.05)
+            return glide_cursor(x2, y2, dur=dur, steps=18, stop_check=stop_check, arc=False)
+        finally:
+            time.sleep(0.03)
+            _call_send_input([_mouse_input(up_flag)])
+
+
+def scroll_at(x: int, y: int, notches: int, *, stop_check=None) -> bool:
+    """Move cursor over `(x, y)` and scroll `notches` (positive=up, negative=down)."""
+    if _user32 is None:
+        return False
+    if not glide_cursor(x, y, stop_check=stop_check):
+        return False
+    if stop_check is not None and stop_check():
+        return False
+    return scroll_wheel(notches)

@@ -562,10 +562,21 @@ def _make_handler(overlay: FloatingOverlay):
                 snap = overlay.runner.snapshot() if getattr(overlay, "runner", None) is not None else {}
                 self._json(200, {"ok": True, "metrics": snap.get("metrics", {})})
                 return
+            if path == "/api/diagnostics":
+                from ..diagnostics import global_diagnostics
+
+                diag = global_diagnostics()
+                self._json(200, {"ok": True, "summary": diag.summary(), "recent": diag.recent(limit=40)})
+                return
             if path == "/api/memories":
                 runner = getattr(overlay, "runner", None)
                 items = runner.memory_store.list_active(limit=100) if (runner is not None and getattr(runner, "memory_store", None) is not None) else []
                 self._json(200, {"ok": True, "memories": items})
+                return
+            if path == "/api/memories/export":
+                runner = getattr(overlay, "runner", None)
+                items = runner.memory_store.export_all() if (runner is not None and getattr(runner, "memory_store", None) is not None) else []
+                self._json(200, {"ok": True, "count": len(items), "memories": items})
                 return
             if path == "/api/shortcuts":
                 runner = getattr(overlay, "runner", None)
@@ -686,6 +697,25 @@ def _make_handler(overlay: FloatingOverlay):
                     return
                 self._json(200, {"ok": True, "deleted": runner.memory_store.forget(target)})
                 return
+            if path == "/api/memories/edit":
+                runner = getattr(overlay, "runner", None)
+                mid = str(body.get("id") or "").strip()
+                content = str(body.get("content") or "").strip()
+                if runner is None or not mid or not content:
+                    self._json(400, {"error": "id and content are required"})
+                    return
+                res = runner.memory_store.edit(mid, content, category=body.get("category"))
+                self._json(200, {"ok": res.get("status") == "updated", "memory": res})
+                return
+            if path == "/api/memories/clear":
+                runner = getattr(overlay, "runner", None)
+                if runner is None:
+                    self._json(503, {"error": "runner unavailable"})
+                    return
+                cat = str(body.get("category") or "").strip()
+                deleted = runner.memory_store.clear_category(cat) if cat else runner.memory_store.clear_all()
+                self._json(200, {"ok": True, "deleted": deleted, "category": cat or "all"})
+                return
             if path == "/api/shortcuts/delete":
                 runner = getattr(overlay, "runner", None)
                 sid = str(body.get("id") or "").strip()
@@ -710,6 +740,28 @@ def _make_handler(overlay: FloatingOverlay):
                     self._json(400, {"error": "id or name is required"})
                     return
                 self._json(200, {"ok": True, "deleted": runner.routine_store.delete(target)})
+                return
+            if path == "/api/routines/update":
+                runner = getattr(overlay, "runner", None)
+                target = str(body.get("id") or body.get("name") or "").strip()
+                if runner is None or not target:
+                    self._json(400, {"error": "id or name is required"})
+                    return
+                if "new_name" in body:
+                    ok = runner.routine_store.rename(target, str(body["new_name"]))
+                    self._json(200, {"ok": ok})
+                    return
+                if "paused" in body:
+                    ok = runner.routine_store.set_paused(target, bool(body["paused"]))
+                    self._json(200, {"ok": ok})
+                    return
+                updated = runner.routine_store.edit(
+                    target,
+                    steps=body.get("steps"),
+                    description=body.get("description"),
+                    trigger_phrase=body.get("trigger_phrase"),
+                )
+                self._json(200, {"ok": updated is not None, "routine": updated})
                 return
             if path == "/api/reminders":
                 from ..reminders import parse_reminder

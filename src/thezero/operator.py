@@ -17,8 +17,14 @@ from typing import Any, Callable
 
 from .capture.scene import SceneTracker
 from . import chainer, nl_normalize
+from .act.action_engine import ActionRequest, ActionStep, ActionTarget, UniversalActionEngine
 from .act.ledger import ActionLedger
+from .apps import ApplicationRegistry, build_default_registry
 from .commands import Command
+from .context_tracker import ActionHistory
+from .diagnostics import DiagnosticsHub, global_diagnostics
+from .safety.killswitch import KillSwitch
+from .task_context import ContextManager
 
 
 @dataclass(frozen=True)
@@ -32,6 +38,9 @@ class OperatorOutcome:
     after_summary: str = ""
     elapsed_ms: float = 0.0
     duplicate_skipped: bool = False
+    turn_intent: str = "new_task"
+    rewritten_from: str = ""
+    needs_clarification: bool = False
 
 
 class DesktopOperator:
@@ -42,7 +51,12 @@ class DesktopOperator:
         *,
         scene: SceneTracker | None = None,
         ledger: ActionLedger | None = None,
-        history: Any | None = None,
+        killswitch: KillSwitch | None = None,
+        engine: UniversalActionEngine | None = None,
+        history: ActionHistory | None = None,
+        context: ContextManager | None = None,
+        apps: ApplicationRegistry | None = None,
+        diagnostics: DiagnosticsHub | None = None,
         memory_store: Any | None = None,
         reminder_store: Any | None = None,
         shortcut_store: Any | None = None,
@@ -53,7 +67,19 @@ class DesktopOperator:
     ) -> None:
         self.scene = scene or SceneTracker()
         self.ledger = ledger or ActionLedger()
-        self.history = history
+        self.killswitch = killswitch or KillSwitch()
+        self.history = history or (context.history if context is not None else ActionHistory())
+        self.context = context or ContextManager(history=self.history)
+        self.apps = apps or build_default_registry()
+        self.diagnostics = diagnostics or global_diagnostics()
+        self.engine = engine or UniversalActionEngine(
+            scene=self.scene,
+            ledger=self.ledger,
+            killswitch=self.killswitch,
+            diagnostics=self.diagnostics,
+            on_confirm=on_confirm,
+            on_highlight=on_highlight,
+        )
         self.memory_store = memory_store
         self.reminder_store = reminder_store
         self.shortcut_store = shortcut_store
@@ -76,13 +102,95 @@ class DesktopOperator:
         self.ledger.set_task_id(tid)
         raw = (text or "").strip()
 
-        # 1. PERCEIVE
+        # 1. PERCEIVE & SYNC CONTEXT
         before_delta = self.scene.observe(None, refresh_uia=False)
         before_snap = before_delta.current
+        self.context.update_scene(before_snap)
 
-        # 2. UNDERSTAND (dictation shield preserves literal words; otherwise normalize)
+        # 2. CLASSIFY TURN & RESOLVE CONVERSATIONAL CONTEXT
+        turn = self.context.classify_turn(raw)
+        if turn.intent == "cancellation":
+            self.context.cancel_task()
+            msg = "Stopped and cancelled the current task."
+            self.context.record_turn(raw, msg, action_kind="cancel")
+            return OperatorOutcome(
+                action_id="0",
+                task_id=tid,
+                handled=True,
+                verified=True,
+                reply=msg,
+                before_summary=before_snap.summary(),
+                elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+                turn_intent=turn.intent,
+            )
+        if turn.intent == "interruption":
+            self.context.pause_task()
+            msg = "Paused the current task. Say resume when you're ready."
+            self.context.record_turn(raw, msg, action_kind="pause")
+            return OperatorOutcome(
+                action_id="0",
+                task_id=tid,
+                handled=True,
+                verified=True,
+                reply=msg,
+                before_summary=before_snap.summary(),
+                elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+                turn_intent=turn.intent,
+            )
+        if turn.intent == "resumption":
+            task = self.context.resume_task()
+            if task is None:
+                msg = "There is no paused task to resume."
+                return OperatorOutcome(
+                    action_id="0",
+                    task_id=tid,
+                    handled=True,
+                    verified=False,
+                    reply=msg,
+                    before_summary=before_snap.summary(),
+                    elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+                    turn_intent=turn.intent,
+                )
+            nxt = self.context.next_ready_step()
+            msg = f"Resuming {task.objective}: {nxt.description}." if nxt else f"Resumed {task.objective}."
+            self.context.record_turn(raw, msg, action_kind="resume")
+            return OperatorOutcome(
+                action_id="0",
+                task_id=task.task_id,
+                handled=True,
+                verified=True,
+                reply=msg,
+                before_summary=before_snap.summary(),
+                elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+                turn_intent=turn.intent,
+            )
+
+        if turn.intent == "correction":
+            self.context.apply_correction(raw, target_override=turn.target_override, app_override=turn.app_override)
+
         literal = nl_normalize.extract_dictation_target(raw)
-        canonical_text = raw if literal is not None else (nl_normalize.normalize_command(raw) or raw)
+        exec_text = raw
+        rewritten_from = ""
+        if literal is None and turn.intent in {"continuation", "correction"}:
+            rewritten, ref = self.context.rewrite_with_context(raw)
+            if ref is not None and ref.ambiguous and ref.ask_user:
+                self.context.record_turn(raw, ref.ask_user, action_kind="clarify")
+                return OperatorOutcome(
+                    action_id="0",
+                    task_id=tid,
+                    handled=True,
+                    verified=False,
+                    reply=ref.ask_user,
+                    before_summary=before_snap.summary(),
+                    elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+                    turn_intent=turn.intent,
+                    needs_clarification=True,
+                )
+            if rewritten and rewritten != raw:
+                rewritten_from = raw
+                exec_text = rewritten
+
+        canonical_text = exec_text if literal is not None else (nl_normalize.normalize_command(exec_text) or exec_text)
 
         # 3. RECORD IN LEDGER (unique task/action ID + pre-action scene token)
         synthetic_cmd = Command("natural", {"text": canonical_text}, canonical_text, 0)
@@ -90,7 +198,7 @@ class DesktopOperator:
 
         # 4. EXECUTE through existing local-first chainer/AST/desktop_ops/local_brain pipeline
         reply = await chainer.try_handle_fast(
-            raw,
+            exec_text,
             live=live,
             provider=provider,
             recent_names=self.recent_names,
@@ -114,11 +222,15 @@ class DesktopOperator:
                 reply="",
                 before_summary=before_snap.summary(),
                 elapsed_ms=round(elapsed, 2),
+                turn_intent=turn.intent,
+                rewritten_from=rewritten_from,
             )
 
-        # 5. VERIFY updated interface state
+        # 5. VERIFY updated interface state & update operational context
         after_delta = self.scene.observe(None, refresh_uia=False)
         after_snap = after_delta.current
+        self.context.update_scene(after_snap)
+        self.context.record_turn(raw, reply, action_kind=turn.intent, target=canonical_text[:60])
         failed = any(
             k in reply.lower()
             for k in ("couldn't", "could not", "cancelled", "refused", "failed", "not found", "only ")
@@ -135,7 +247,20 @@ class DesktopOperator:
                 after_scene=after_snap,
             )
 
-        # 6. REPORT
+        # 6. RECORD DIAGNOSTICS & REPORT (scrubbed via DiagnosticsHub)
+        self.diagnostics.record(
+            kind="task",
+            name=turn.intent,
+            correlation_id=tid,
+            task_id=tid,
+            action_id=str(rec.action_id),
+            app_id=after_snap.app_name,
+            method="local",
+            status="verified" if verified else "failed",
+            verified=verified,
+            duration_ms=elapsed,
+            reason=reply[:180],
+        )
         return OperatorOutcome(
             action_id=str(rec.action_id),
             task_id=tid,
@@ -145,4 +270,6 @@ class DesktopOperator:
             before_summary=before_snap.summary(),
             after_summary=after_snap.summary(),
             elapsed_ms=round(elapsed, 2),
+            turn_intent=turn.intent,
+            rewritten_from=rewritten_from,
         )

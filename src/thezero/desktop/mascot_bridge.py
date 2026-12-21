@@ -14,6 +14,17 @@ from typing import Any
 
 DEFAULT_MASCOT_HOST = "127.0.0.1"
 DEFAULT_MASCOT_PORT = 8771
+_ALLOWED_WS_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def is_allowed_origin(origin: str | None) -> bool:
+    """Allow only loopback origins (or empty/null for local desktop WebView/file preview)."""
+    if not origin or origin.lower() == "null":
+        return True
+    low = origin.strip().lower()
+    if low.startswith(("http://127.0.0.1", "https://127.0.0.1", "http://localhost", "https://localhost", "file://")):
+        return True
+    return False
 
 _STATE_MAP: dict[str, str] = {
     "ambient": "idle",
@@ -133,7 +144,18 @@ class MascotBridge:
 
         self._stop_event = asyncio.Event()
 
+        bind_host = self.host if self.host in _ALLOWED_WS_HOSTS else DEFAULT_MASCOT_HOST
+
         async def handler(ws: Any) -> None:
+            try:
+                req = getattr(ws, "request", None)
+                headers = getattr(req, "headers", None) if req is not None else getattr(ws, "request_headers", None)
+                origin = headers.get("Origin") if headers is not None else None
+                if not is_allowed_origin(origin):
+                    await ws.close(code=1008, reason="non-loopback origin rejected")
+                    return
+            except Exception:
+                pass
             self._clients.add(ws)
             try:
                 await ws.send(json.dumps(self.current_payload()))
@@ -145,7 +167,7 @@ class MascotBridge:
                 self._clients.discard(ws)
 
         try:
-            async with websockets.serve(handler, self.host, self.port):
+            async with websockets.serve(handler, bind_host, self.port):
                 await self._stop_event.wait()
         except OSError:
             # Port already in use by another instance — fail soft cleanly.

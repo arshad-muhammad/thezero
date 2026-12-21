@@ -146,7 +146,10 @@ REGIONS: dict[str, tuple[int, int, int, int]] = {
     "full": (0, 0, 1, 1),
 }
 
+SW_MINIMIZE = 6
+SW_MAXIMIZE = 3
 SW_RESTORE = 9
+WM_CLOSE = 0x0010
 SWP_NOZORDER = 0x0004
 SWP_SHOWWINDOW = 0x0040
 DWMWA_EXTENDED_FRAME_BOUNDS = 9
@@ -170,28 +173,41 @@ VK_MAP = {
     "ctrl": 0x11,
     "alt": 0x12,
     "shift": 0x10,
+    "win": 0x5B,
     "tab": 0x09,
     "space": 0x20,
     "back": 0x08,
     "home": 0x24,
     "end": 0x23,
+    "pgup": 0x21,
+    "pgdn": 0x22,
     "left": 0x25,
+    "up": 0x26,
     "right": 0x27,
+    "down": 0x28,
     "f5": 0x74,
     "a": 0x41,
     "c": 0x43,
+    "d": 0x44,
     "f": 0x46,
     "k": 0x4B,
     "l": 0x4C,
     "m": 0x4D,
     "n": 0x4E,
+    "r": 0x52,
+    "s": 0x53,
     "t": 0x54,
     "v": 0x56,
     "w": 0x57,
+    "x": 0x58,
     "z": 0x5A,
     "plus": 0xBB,
     "minus": 0xBD,
     "zero": 0x30,
+    "period": 0xBE,
+    "volume_mute": 0xAD,
+    "volume_down": 0xAE,
+    "volume_up": 0xAF,
     "media_next": 0xB0,
     "media_prev": 0xB1,
     "media_stop": 0xB2,
@@ -556,6 +572,119 @@ def windows_of(exe: str) -> list[int]:
 
     _user32.EnumWindows(_ENUM_PROC(cb), 0)
     return found
+
+
+def all_user_windows() -> list[tuple[int, str]]:
+    """Return `[(hwnd, title), ...]` of visible top-level windows INCLUDING minimized ones."""
+    if _user32 is None or _ENUM_PROC is None:
+        return []
+    out: list[tuple[int, str]] = []
+
+    def cb(hwnd, _lp):
+        if _user32.IsWindowVisible(hwnd):
+            n = int(_user32.GetWindowTextLengthW(hwnd))
+            if n > 0:
+                buf = ctypes.create_unicode_buffer(n + 1)
+                _user32.GetWindowTextW(hwnd, buf, n + 1)
+                title = buf.value
+                if title.strip().lower() not in SKIP_TITLES and not is_tool_window(int(hwnd)):
+                    out.append((int(hwnd), title))
+        return True
+
+    _user32.EnumWindows(_ENUM_PROC(cb), 0)
+    return out
+
+
+def find_any_window(name: str) -> tuple[int, str]:
+    """Find a running window by title or app hint, including minimized windows."""
+    key = TITLE_HINTS.get((name or "").strip().lower(), (name or "").strip().lower())
+    if not key:
+        return 0, ""
+    for hwnd, title in all_user_windows():
+        if key in title.lower():
+            return hwnd, title
+    # Fallback: match executable basename if available
+    for hwnd, title in all_user_windows():
+        if key in (exe_of(hwnd) or "").lower():
+            return hwnd, title
+    return 0, ""
+
+
+def minimize_window(hwnd: int) -> bool:
+    if _user32 is None or not hwnd or not _is_valid_window(hwnd):
+        return False
+    return bool(_user32.ShowWindow(int(hwnd), SW_MINIMIZE) or True)
+
+
+def maximize_window(hwnd: int) -> bool:
+    if _user32 is None or not hwnd or not _is_valid_window(hwnd):
+        return False
+    _user32.ShowWindow(int(hwnd), SW_MAXIMIZE)
+    focus_window(int(hwnd))
+    return True
+
+
+def restore_window(hwnd: int) -> bool:
+    if _user32 is None or not hwnd or not _is_valid_window(hwnd):
+        return False
+    _user32.ShowWindow(int(hwnd), SW_RESTORE)
+    focus_window(int(hwnd))
+    return True
+
+
+def close_window(hwnd: int) -> bool:
+    if _user32 is None or not hwnd or not _is_valid_window(hwnd):
+        return False
+    return bool(_user32.PostMessageW(int(hwnd), WM_CLOSE, 0, 0))
+
+
+def minimize_all_windows() -> int:
+    """Minimize all visible user windows (excluding TheZero overlay & shell)."""
+    if _user32 is None:
+        return 0
+    wins = [(h, t) for h, t in visible_windows() if t.strip().lower() not in SKIP_TITLES and not is_tool_window(h)]
+    count = 0
+    for h, _t in wins:
+        if "thezero" in _t.lower():
+            continue
+        _user32.ShowWindow(int(h), SW_MINIMIZE)
+        count += 1
+    if count == 0:
+        send_key("win", "d")
+    return count
+
+
+def restore_all_windows() -> int:
+    """Restore minimized user windows (excluding TheZero overlay & shell)."""
+    if _user32 is None:
+        return 0
+    count = 0
+    for h, t in all_user_windows():
+        if _user32.IsIconic(h) and "thezero" not in t.lower():
+            _user32.ShowWindow(int(h), SW_RESTORE)
+            count += 1
+    return count
+
+
+def lock_screen() -> bool:
+    if _user32 is None:
+        return False
+    try:
+        return bool(_user32.LockWorkStation())
+    except Exception:
+        return False
+
+
+def scroll_wheel(notches: int) -> bool:
+    """Scroll vertically at the current cursor position (negative = down, positive = up)."""
+    if _user32 is None:
+        return False
+    try:
+        from .windows import MOUSEEVENTF_WHEEL, WHEEL_DELTA, _mouse_input
+
+        return _call_send_input([_mouse_input(MOUSEEVENTF_WHEEL, data=int(notches) * WHEEL_DELTA)]) == 1
+    except Exception:
+        return False
 
 
 def visible_windows() -> list[tuple[int, str]]:

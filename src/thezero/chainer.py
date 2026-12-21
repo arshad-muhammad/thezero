@@ -641,6 +641,225 @@ _UNDO = re.compile(
 )
 
 
+_WIN_MIN_ALL = re.compile(
+    r"^(?:please\s+)?(?:minimi[sz]e|minize|hide|clear)\s+(?:all(?:\s+(?:the\s+|my\s+)?windows)?|everything|desktop)$|^show\s+(?:the\s+|my\s+)?desktop$",
+    re.I,
+)
+_WIN_RESTORE_ALL = re.compile(
+    r"^(?:please\s+)?(?:restore|unminimi[sz]e|show|bring\s+back)\s+(?:all(?:\s+(?:the\s+|my\s+)?windows)?|everything)$",
+    re.I,
+)
+_WIN_OP = re.compile(
+    r"^(?:please\s+)?(?P<op>minimi[sz]e|minize|maximi[sz]e|maxize|restore|unminimi[sz]e|close|quit|exit|switch\s+to|focus|bring\s+to\s+front)\s+(?:the\s+|my\s+)?(?P<target>.+?)(?:\s+(?:window|app|application))?[.!?]*$",
+    re.I,
+)
+_WIN_CURRENT = re.compile(
+    r"^(?:please\s+)?(?P<op>minimi[sz]e|minize|maximi[sz]e|maxize|restore|unminimi[sz]e|close)(?:\s+(?:this|the|current|active)(?:\s+window)?)?[.!?]*$",
+    re.I,
+)
+_SYS_ACTIONS: tuple[tuple[str, str, str], ...] = (
+    (r"(?:mute|unmute)(?:\s+(?:the\s+|my\s+)?(?:sound|audio|volume|pc|computer|speakers?))?", "Toggled mute", "mute"),
+    (r"(?:turn\s+up(?:\s+the)?\s+volume|volume\s+up|increase(?:\s+the)?\s+volume|raise(?:\s+the)?\s+volume|louder)", "Volume up", "vol_up"),
+    (r"(?:turn\s+down(?:\s+the)?\s+volume|volume\s+down|decrease(?:\s+the)?\s+volume|lower(?:\s+the)?\s+volume|quieter)", "Volume down", "vol_down"),
+    (r"(?:take\s+(?:a\s+)?)?(?:screenshot|screen\s*shot|screnshot|snip|capture\s+screen)", "Opened Snipping Tool", "screenshot"),
+    (r"lock\s+(?:the\s+|my\s+)?(?:screen|pc|computer|laptop|windows)", "Locked screen", "lock"),
+    (r"(?:open\s+)?task\s*manager", "Opened Task Manager", "taskmgr"),
+    (r"(?:open\s+)?(?:windows\s+)?settings", "Opened Windows Settings", "settings"),
+    (r"(?:open\s+)?emoji(?:\s+picker)?", "Opened emoji picker", "emoji"),
+    (r"(?:open\s+)?clipboard\s+history", "Opened clipboard history", "clipboard_history"),
+    (r"(?:new|create)\s+(?:virtual\s+)?desktop", "Created new desktop", "desktop_new"),
+    (r"(?:next|switch)\s+(?:virtual\s+)?desktop", "Next desktop", "desktop_next"),
+    (r"(?:previous|prev)\s+(?:virtual\s+)?desktop", "Previous desktop", "desktop_prev"),
+    (r"(?:next\s+window|switch\s+window|alt\s*tab)", "Switched window", "alt_tab"),
+    (r"(?:scroll\s+down|go\s+down)(?:\s+a\s+(?:bit|lot|little))?", "Scrolled down", "scroll_down"),
+    (r"(?:scroll\s+up|go\s+up)(?:\s+a\s+(?:bit|lot|little))?", "Scrolled up", "scroll_up"),
+    (r"(?:scroll\s+to\s+(?:the\s+)?top|go\s+to\s+(?:the\s+)?top|top\s+of\s+(?:the\s+)?page)", "Scrolled to top", "home"),
+    (r"(?:scroll\s+to\s+(?:the\s+)?bottom|go\s+to\s+(?:the\s+)?bottom|bottom\s+of\s+(?:the\s+)?page)", "Scrolled to bottom", "end"),
+    (r"page\s+down", "Page down", "pgdn"),
+    (r"page\s+up", "Page up", "pgup"),
+    (r"(?:reload|refresh)(?:\s+(?:the|this)\s+page)?", "Reloaded page", "reload"),
+    (r"(?:actually\s*,?\s*)?go\s+back|navigate\s+back|previous\s+page", "Went back", "back"),
+    (r"go\s+forward|navigate\s+forward|next\s+page", "Went forward", "forward"),
+    (r"zoom\s+in(?:\s+on\s+(?:the\s+|this\s+)?page)?", "Zoomed in", "zoom_in"),
+    (r"zoom\s+out(?:\s+on\s+(?:the\s+|this\s+)?page)?", "Zoomed out", "zoom_out"),
+    (r"reset\s+zoom|normal\s+zoom", "Reset zoom", "zoom_reset"),
+    (r"select\s+all", "Selected all", "select_all"),
+    (r"copy(?:\s+(?:that|this|it|selection))?", "Copied", "copy"),
+    (r"paste(?:\s+(?:that|this|it|here))?", "Pasted", "paste"),
+    (r"cut(?:\s+(?:that|this|it|selection))?", "Cut", "cut"),
+    (r"save(?:\s+(?:this|the\s+file|it))?", "Saved", "save"),
+    (r"find\s+on\s+page|open\s+find", "Opened Find", "find"),
+    (r"close\s+(?:this|that|the|current)?\s*tab", "Closed tab", "close_tab"),
+    (r"reopen\s+(?:closed\s+|last\s+)?tab", "Reopened tab", "reopen_tab"),
+)
+_TIME_RE = re.compile(r"^(?:what(?:'s|\s+is)\s+the\s+time|tell\s+me\s+the\s+time|current\s+time|time\s+now)[?.!]*$", re.I)
+_DATE_RE = re.compile(r"^(?:what(?:'s|\s+is)\s+(?:the|today'?s)\s+date|today'?s\s+date|what\s+day\s+is\s+(?:it|today))[?.!]*$", re.I)
+
+
+async def _handle_window_control(text: str, history: Any | None = None) -> str | None:
+    clean = strip_wake(text).strip()
+    if not clean:
+        return None
+    # Do not hijack "close <X> tab" (handled by browser tab awareness).
+    if re.search(r"\btab\b", clean, re.I):
+        return None
+
+    if _WIN_MIN_ALL.match(clean):
+        n = await asyncio.to_thread(windows_layout.minimize_all_windows)
+        return f"Minimized {n} window(s)." if n else "Showing desktop."
+
+    if _WIN_RESTORE_ALL.match(clean):
+        n = await asyncio.to_thread(windows_layout.restore_all_windows)
+        return f"Restored {n} window(s)." if n else "No minimized windows to restore."
+
+    mc = _WIN_CURRENT.match(clean)
+    if mc:
+        op = mc.group("op").lower()
+        hwnd, title = await asyncio.to_thread(windows_layout.target_window)
+        if not hwnd:
+            return "No active window found."
+        if op.startswith(("min",)):
+            prev_rect = await asyncio.to_thread(windows_layout.get_window_rect, hwnd)
+            ok = await asyncio.to_thread(windows_layout.minimize_window, hwnd)
+            if ok and history is not None and prev_rect is not None and hasattr(history, "push_undo"):
+                history.push_undo("move_window", label=title[:30], hwnd=hwnd, rect=prev_rect)
+            return f"Minimized {title[:40]}." if ok else "Couldn't minimize that window."
+        if op.startswith(("max",)):
+            ok = await asyncio.to_thread(windows_layout.maximize_window, hwnd)
+            return f"Maximized {title[:40]}." if ok else "Couldn't maximize that window."
+        if op.startswith(("rest", "unmin")):
+            ok = await asyncio.to_thread(windows_layout.restore_window, hwnd)
+            return f"Restored {title[:40]}." if ok else "Couldn't restore that window."
+        if op == "close":
+            ok = await asyncio.to_thread(windows_layout.close_window, hwnd)
+            return f"Closed {title[:40]}." if ok else "Couldn't close that window."
+
+    m = _WIN_OP.match(clean)
+    if m:
+        op = m.group("op").lower()
+        target = m.group("target").strip()
+        if not target or target.lower() in {"tab", "all", "everything", "windows", "all windows"}:
+            return None
+        hwnd, title = await asyncio.to_thread(windows_layout.find_any_window, target)
+        if not hwnd:
+            return None
+        label = (title or target)[:40]
+        if op.startswith(("min",)):
+            prev_rect = await asyncio.to_thread(windows_layout.get_window_rect, hwnd)
+            ok = await asyncio.to_thread(windows_layout.minimize_window, hwnd)
+            if ok and history is not None and prev_rect is not None and hasattr(history, "push_undo"):
+                history.push_undo("move_window", label=label, hwnd=hwnd, rect=prev_rect)
+            return f"Minimized {label}." if ok else f"Couldn't minimize {target}."
+        if op.startswith(("max",)):
+            ok = await asyncio.to_thread(windows_layout.maximize_window, hwnd)
+            return f"Maximized {label}." if ok else f"Couldn't maximize {target}."
+        if op.startswith(("rest", "unmin")):
+            ok = await asyncio.to_thread(windows_layout.restore_window, hwnd)
+            return f"Restored {label}." if ok else f"Couldn't restore {target}."
+        if op in {"close", "quit", "exit"}:
+            ok = await asyncio.to_thread(windows_layout.close_window, hwnd)
+            return f"Closed {label}." if ok else f"Couldn't close {target}."
+        if op.startswith(("switch", "focus", "bring")):
+            ok = await asyncio.to_thread(windows_layout.restore_window, hwnd)
+            if ok:
+                _spawn_window_glide(hwnd)
+                return f"Switched to {label}."
+            return f"Couldn't switch to {target}."
+    return None
+
+
+async def _handle_system_actions(text: str, history: Any | None = None) -> str | None:
+    import datetime as dt
+    import os
+
+    clean = strip_wake(text).strip()
+    if _TIME_RE.match(clean):
+        return f"It's {dt.datetime.now().strftime('%I:%M %p').lstrip('0')}."
+    if _DATE_RE.match(clean):
+        return f"Today is {dt.datetime.now().strftime('%A, %B %d, %Y')}."
+
+    norm = _norm_clause(text)
+    if not norm or len(norm) > 50:
+        return None
+    for pat, label, code in _SYS_ACTIONS:
+        if not re.fullmatch(pat, norm):
+            continue
+        if code == "mute":
+            await asyncio.to_thread(windows_layout.send_key, "volume_mute")
+        elif code == "vol_up":
+            for _ in range(4):
+                await asyncio.to_thread(windows_layout.send_key, "volume_up")
+        elif code == "vol_down":
+            for _ in range(4):
+                await asyncio.to_thread(windows_layout.send_key, "volume_down")
+        elif code == "screenshot":
+            await asyncio.to_thread(windows_layout.send_key, "win", "shift", "s")
+        elif code == "lock":
+            await asyncio.to_thread(windows_layout.lock_screen)
+        elif code == "taskmgr":
+            await asyncio.to_thread(windows_layout.send_key, "ctrl", "shift", "esc")
+        elif code == "settings":
+            await asyncio.to_thread(os.startfile, "ms-settings:")
+        elif code == "emoji":
+            await asyncio.to_thread(windows_layout.send_key, "win", "period")
+        elif code == "clipboard_history":
+            await asyncio.to_thread(windows_layout.send_key, "win", "v")
+        elif code == "desktop_new":
+            await asyncio.to_thread(windows_layout.send_key, "win", "ctrl", "d")
+        elif code == "desktop_next":
+            await asyncio.to_thread(windows_layout.send_key, "win", "ctrl", "right")
+        elif code == "desktop_prev":
+            await asyncio.to_thread(windows_layout.send_key, "win", "ctrl", "left")
+        elif code == "alt_tab":
+            await asyncio.to_thread(windows_layout.send_key, "alt", "tab")
+        elif code == "scroll_down":
+            amt = -10 if "lot" in norm else -3 if ("bit" in norm or "little" in norm) else -6
+            await asyncio.to_thread(windows_layout.scroll_wheel, amt)
+        elif code == "scroll_up":
+            amt = 10 if "lot" in norm else 3 if ("bit" in norm or "little" in norm) else 6
+            await asyncio.to_thread(windows_layout.scroll_wheel, amt)
+        elif code == "home":
+            await asyncio.to_thread(windows_layout.send_key, "home")
+        elif code == "end":
+            await asyncio.to_thread(windows_layout.send_key, "end")
+        elif code == "pgdn":
+            await asyncio.to_thread(windows_layout.send_key, "pgdn")
+        elif code == "pgup":
+            await asyncio.to_thread(windows_layout.send_key, "pgup")
+        elif code == "reload":
+            await asyncio.to_thread(windows_layout.send_key, "ctrl", "r")
+        elif code == "back":
+            await asyncio.to_thread(windows_layout.send_key, "alt", "left")
+        elif code == "forward":
+            await asyncio.to_thread(windows_layout.send_key, "alt", "right")
+        elif code == "zoom_in":
+            await asyncio.to_thread(windows_layout.send_key, "ctrl", "plus")
+        elif code == "zoom_out":
+            await asyncio.to_thread(windows_layout.send_key, "ctrl", "minus")
+        elif code == "zoom_reset":
+            await asyncio.to_thread(windows_layout.send_key, "ctrl", "zero")
+        elif code == "select_all":
+            await asyncio.to_thread(windows_layout.send_key, "ctrl", "a")
+        elif code == "copy":
+            await asyncio.to_thread(windows_layout.send_key, "ctrl", "c")
+        elif code == "paste":
+            await asyncio.to_thread(windows_layout.send_key, "ctrl", "v")
+        elif code == "cut":
+            await asyncio.to_thread(windows_layout.send_key, "ctrl", "x")
+        elif code == "save":
+            await asyncio.to_thread(windows_layout.send_key, "ctrl", "s")
+        elif code == "find":
+            await asyncio.to_thread(windows_layout.send_key, "ctrl", "f")
+        elif code == "close_tab":
+            if history is not None and hasattr(history, "push_undo"):
+                history.push_undo("close_tab", label="tab", hwnd=windows_layout.LAST_BROWSER_HWND)
+            await asyncio.to_thread(windows_layout.send_key, "ctrl", "w")
+        elif code == "reopen_tab":
+            await asyncio.to_thread(windows_layout.send_key, "ctrl", "shift", "t")
+        return f"{label}."
+    return None
+
+
 async def _handle_undo(text: str, history: Any | None) -> str | None:
     if history is None or not hasattr(history, "pop_undo"):
         return None
@@ -1225,6 +1444,16 @@ async def try_handle_fast(
     fu_reply = await _handle_followup(raw, history)
     if fu_reply is not None:
         return fu_reply
+
+    # 0.7 Window state controls ("minimize all windows", "minimize Chrome", "maximize", "close Notepad", "switch to VS Code")
+    win_reply = await _handle_window_control(raw, history)
+    if win_reply is not None:
+        return win_reply
+
+    # 0.8 Everyday system/media/navigation/clipboard shortcuts (volume, mute, scroll, screenshot, lock, reload, back, copy/paste, time/date)
+    sys_reply = await _handle_system_actions(raw, history)
+    if sys_reply is not None:
+        return sys_reply
 
     # 1. Tiling intents & follow-ups ("open 4 browsers", "top left YouTube")
     tiled = await tile_intent.try_handle(raw, live=live)

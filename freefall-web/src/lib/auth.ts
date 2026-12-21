@@ -13,7 +13,16 @@ export interface WebUser {
 
 const COOKIE_NAME = "thezero_session";
 const DATA_FILE = path.join(process.cwd(), ".thezero-web-users.json");
-const SECRET = process.env.THEZERO_WEB_SECRET || "thezero-local-dev-secret-change-in-prod";
+const DEV_FALLBACK_SECRET = crypto.randomBytes(32).toString("hex");
+
+function getSigningSecret(): string {
+  const configured = process.env.THEZERO_WEB_SECRET?.trim();
+  if (configured) return configured;
+  if (process.env.NODE_ENV === "production") {
+    throw new Error("THEZERO_WEB_SECRET must be set in production.");
+  }
+  return DEV_FALLBACK_SECRET;
+}
 
 function readUsers(): WebUser[] {
   try {
@@ -72,14 +81,14 @@ export function authenticateUser(email: string, password: string): WebUser | nul
 
 function signToken(payload: { id: string; email: string; name: string }): string {
   const body = Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
-  const sig = crypto.createHmac("sha256", SECRET).update(body).digest("base64url");
+  const sig = crypto.createHmac("sha256", getSigningSecret()).update(body).digest("base64url");
   return `${body}.${sig}`;
 }
 
 function verifyToken(token: string): { id: string; email: string; name: string } | null {
   const [body, sig] = token.split(".");
   if (!body || !sig) return null;
-  const expected = crypto.createHmac("sha256", SECRET).update(body).digest("base64url");
+  const expected = crypto.createHmac("sha256", getSigningSecret()).update(body).digest("base64url");
   const a = Buffer.from(sig);
   const b = Buffer.from(expected);
   if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
@@ -95,6 +104,7 @@ export async function setSessionCookie(user: WebUser): Promise<void> {
   store.set(COOKIE_NAME, signToken({ id: user.id, email: user.email, name: user.name }), {
     httpOnly: true,
     sameSite: "lax",
+    secure: process.env.NODE_ENV === "production",
     path: "/",
     maxAge: 60 * 60 * 24 * 14,
   });

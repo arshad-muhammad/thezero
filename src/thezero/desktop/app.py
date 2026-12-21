@@ -568,6 +568,29 @@ def _make_handler(overlay: FloatingOverlay):
                 diag = global_diagnostics()
                 self._json(200, {"ok": True, "summary": diag.summary(), "recent": diag.recent(limit=40)})
                 return
+            if path == "/api/background":
+                from ..proactive import global_proactive_agent
+
+                self._json(200, {"ok": True, "background": global_proactive_agent().status_snapshot()})
+                return
+            if path == "/api/skills":
+                runner = getattr(overlay, "runner", None)
+                store = getattr(runner, "skill_store", None)
+                if store is None:
+                    self._json(200, {"ok": True, "skills": [], "runs": []})
+                    return
+                self._json(200, {"ok": True, "skills": [s.to_dict() for s in store.list_all()], "runs": store.recent_runs(20)})
+                return
+            if path == "/api/devices":
+                runner = getattr(overlay, "runner", None)
+                hub = getattr(runner, "sync_hub", None)
+                self._json(200, {"ok": True, "devices": hub.list_devices() if hub is not None else []})
+                return
+            if path == "/api/sync/status":
+                runner = getattr(overlay, "runner", None)
+                hub = getattr(runner, "sync_hub", None)
+                self._json(200, {"ok": True, "sync": hub.status_snapshot() if hub is not None else {"active_devices": 0, "tasks": [], "recent_audit": []}})
+                return
             if path == "/api/memories":
                 runner = getattr(overlay, "runner", None)
                 items = runner.memory_store.list_active(limit=100) if (runner is not None and getattr(runner, "memory_store", None) is not None) else []
@@ -813,6 +836,66 @@ def _make_handler(overlay: FloatingOverlay):
                 if not ok:
                     overlay.runner.run_text(text)
                 self._json(200, {"ok": True, "steered": ok})
+                return
+            if path == "/api/background/control":
+                from ..proactive import global_proactive_agent
+
+                agent = global_proactive_agent()
+                action = str(body.get("action") or "").strip().lower()
+                if action == "pause_all":
+                    agent.pause_all()
+                elif action == "resume_all":
+                    agent.resume_all()
+                elif action == "stop_all":
+                    agent.stop_all()
+                elif action == "cancel":
+                    agent.cancel_task(str(body.get("task_id") or ""))
+                elif action == "allow_app":
+                    agent.allow_app(str(body.get("app") or ""))
+                elif action == "revoke_app":
+                    agent.revoke_app(str(body.get("app") or ""))
+                elif action == "dismiss":
+                    agent.dismiss_notification(str(body.get("notification_id") or ""))
+                elif action == "quiet":
+                    agent.set_quiet_mode(bool(body.get("enabled", True)))
+                self._json(200, {"ok": True, "background": agent.status_snapshot()})
+                return
+            if path == "/api/skills":
+                runner = getattr(overlay, "runner", None)
+                store = getattr(runner, "skill_store", None)
+                if store is None:
+                    self._json(503, {"error": "skill store unavailable"})
+                    return
+                spec, err = store.import_skill(body)
+                if spec is None:
+                    self._json(400, {"error": err})
+                    return
+                self._json(200, {"ok": True, "skill": spec.to_dict()})
+                return
+            if path == "/api/skills/toggle":
+                runner = getattr(overlay, "runner", None)
+                store = getattr(runner, "skill_store", None)
+                if store is None or not body.get("skill_id"):
+                    self._json(400, {"error": "skill_id required"})
+                    return
+                self._json(200, {"ok": store.set_enabled(str(body["skill_id"]), bool(body.get("enabled", True)))})
+                return
+            if path == "/api/skills/delete":
+                runner = getattr(overlay, "runner", None)
+                store = getattr(runner, "skill_store", None)
+                if store is None or not body.get("skill_id"):
+                    self._json(400, {"error": "skill_id required"})
+                    return
+                self._json(200, {"ok": store.delete(str(body["skill_id"]))})
+                return
+            if path == "/api/devices/revoke":
+                runner = getattr(overlay, "runner", None)
+                hub = getattr(runner, "sync_hub", None)
+                did = str(body.get("device_id") or "").strip()
+                if hub is None or not did:
+                    self._json(400, {"error": "device_id required"})
+                    return
+                self._json(200, {"ok": hub.revoke_device(did)})
                 return
             self._json(404, {"error": "not found"})
 

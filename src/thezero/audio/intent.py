@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from .. import instant
-from .utterance import is_stop
+from .utterance import is_hallucination_or_filler, is_stop
 
 _WAKE_PATTERNS = (
     re.compile(r"^(?:hey\s+|ok(?:ay)?\s+)?(?:the\s*zero|thezero)\b[,:\s-]*(.*)$", re.I),
@@ -337,6 +337,8 @@ def classify_utterance(
         return VoiceIntent("pause", text, text)
     if _RESUME_PHRASES.match(text):
         return VoiceIntent("resume", text, text)
+    if not woke and is_hallucination_or_filler(text):
+        return VoiceIntent("ignore", text, "")
 
     app_hint = active_app or memory.last_app or None
     followup_m = _FOLLOWUP_LEAD.match(text)

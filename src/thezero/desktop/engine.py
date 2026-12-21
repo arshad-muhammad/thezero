@@ -201,7 +201,14 @@ class _DesktopLiveBridge:
         self._killswitch = KillSwitch()
         self._decider = get_decider(cfg.decider, cfg)
         backend = (WindowsBackend() if sys.platform == "win32" else DryRunBackend()) if live else DryRunBackend()
+        from ..act import windows_layout
+
+        cur_settings = load_settings()
+        show_cursor = bool(cur_settings.get("visible_cursor", True))
+        windows_layout.set_visible_cursor(show_cursor)
+        windows_layout.set_cursor_speed(str(cur_settings.get("cursor_speed", "natural")))
         self._executor = Executor(backend, self.clock, self._killswitch, live=live)
+        self._executor.glide_cursor = live and show_cursor
 
         async def _confirm(cmd: Command, verdict: Verdict) -> bool:
             prompt = f"{describe_command(cmd)} ({verdict.reason})"
@@ -1082,6 +1089,8 @@ class DesktopRunner:
         return True
 
     def _handle_voice_intent(self, intent: VoiceIntent) -> None:
+        if intent.kind == "ignore":
+            return
         self.speaker.stop()
         if intent.kind == "interrupt":
             self._cancel_current_task("user voice stop", wait_s=0.4)
@@ -1231,7 +1240,14 @@ class DesktopRunner:
         self._active_killswitch = killswitch
         decider = get_decider(cfg.decider, cfg)
         backend = (WindowsBackend() if sys.platform == "win32" else DryRunBackend()) if live else DryRunBackend()
+        from ..act import windows_layout
+
+        cur_settings = load_settings()
+        show_cursor = bool(cur_settings.get("visible_cursor", True))
+        windows_layout.set_visible_cursor(show_cursor)
+        windows_layout.set_cursor_speed(str(cur_settings.get("cursor_speed", "natural")))
         executor = Executor(backend, clock, killswitch, live=live)
+        executor.glide_cursor = live and show_cursor
         if live and sys.platform == "win32" and getattr(self, "_ink", None) is not None:
             executor.on_highlight = lambda verb, args: self._ink.draw(verb, args, ttl_s=1.2)
 
@@ -1646,7 +1662,14 @@ class DesktopRunner:
         provider = fast_provider if fast_provider is not None else get_provider(cfg.provider, cfg)
         decider = get_decider(cfg.decider, cfg)
         backend = (WindowsBackend() if sys.platform == "win32" else DryRunBackend()) if live else DryRunBackend()
+        from ..act import windows_layout
+
+        cur_settings = load_settings()
+        show_cursor = bool(cur_settings.get("visible_cursor", True))
+        windows_layout.set_visible_cursor(show_cursor)
+        windows_layout.set_cursor_speed(str(cur_settings.get("cursor_speed", "natural")))
         executor = Executor(backend, clock, killswitch, live=live)
+        executor.glide_cursor = live and show_cursor
         if live and sys.platform == "win32" and getattr(self, "_ink", None) is not None:
             executor.on_highlight = lambda verb, args: self._ink.draw(verb, args, ttl_s=1.2)
 
@@ -1687,11 +1710,37 @@ class DesktopRunner:
         async def prompt_confirm(cmd: Command, verdict: Verdict) -> bool:
             nonlocal confirm_grace_until
             prompt = f"{describe_command(cmd)} ({verdict.reason})"
+            ink = getattr(self, "_ink", None)
+            if live and sys.platform == "win32" and ink is not None:
+                el = cmd.args.get("element")
+                if isinstance(el, dict) and all(k in el for k in ("x", "y", "w", "h")):
+                    ink.draw(
+                        "box",
+                        {
+                            "x": int(el["x"]),
+                            "y": int(el["y"]),
+                            "w": max(24, int(el["w"])),
+                            "h": max(24, int(el["h"])),
+                            "color": "#DC2626",
+                        },
+                        ttl_s=8.0,
+                    )
+                    ink.draw(
+                        "label",
+                        {"x": int(el["x"]), "y": max(8, int(el["y"]) - 26), "text": "Confirm action?", "color": "#DC2626"},
+                        ttl_s=8.0,
+                    )
+                elif "x" in cmd.args and "y" in cmd.args:
+                    cx, cy = int(cmd.args["x"]), int(cmd.args["y"])
+                    ink.draw("circle", {"x": cx, "y": cy, "r": 28, "color": "#DC2626"}, ttl_s=8.0)
+                    ink.draw("label", {"x": cx + 30, "y": max(8, cy - 12), "text": "Confirm?", "color": "#DC2626"}, ttl_s=8.0)
             self._emit_state("confirming", prompt)
             confirming_lock.set()
             try:
                 return await asyncio.to_thread(prompt_confirm_sync, prompt)
             finally:
+                if ink is not None:
+                    ink.clear()
                 confirm_grace_until = time.monotonic() + 0.35
                 confirming_lock.clear()
                 self._emit_state("acting", "Continuing...")

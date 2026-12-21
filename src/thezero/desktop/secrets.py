@@ -76,6 +76,8 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "windows_client": "auto",  # "auto" | "python" | "rust"
     "mode": "live",
     "confirmations": False,
+    "visible_cursor": True,
+    "cursor_speed": "natural",
     "account_email": "",
     "voice_mode": "continuous",
     "wake_word": True,

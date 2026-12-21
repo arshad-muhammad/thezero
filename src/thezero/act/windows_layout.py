@@ -1127,31 +1127,264 @@ def tile_existing(app: str = "", count: int = 0) -> dict:
     }
 
 
-def glide_cursor(x: int, y: int, dur: float = 0.28, steps: int = 16) -> None:
-    """Smoothly glide the cursor to `(x, y)` in physical screen pixels."""
+_VISIBLE_CURSOR: bool = True
+_CURSOR_SPEED: str = "natural"  # "fast" | "natural" | "demo"
+
+_SPEED_PRESETS: dict[str, tuple[float, float, float, float]] = {
+    # preset: (min_dur_s, max_dur_s, arc_ratio, max_arc_px)
+    "fast": (0.07, 0.18, 0.03, 20.0),
+    "natural": (0.12, 0.38, 0.08, 48.0),
+    "demo": (0.28, 0.70, 0.12, 72.0),
+}
+
+
+def set_visible_cursor(enabled: bool) -> None:
+    """Enable or disable smooth visible cursor gliding globally."""
+    global _VISIBLE_CURSOR
+    _VISIBLE_CURSOR = bool(enabled)
+
+
+def visible_cursor_enabled() -> bool:
+    return _VISIBLE_CURSOR
+
+
+def set_cursor_speed(speed: str) -> None:
+    """Configure cursor glide speed preset: 'fast', 'natural', or 'demo'."""
+    global _CURSOR_SPEED
+    key = (speed or "natural").strip().lower()
+    _CURSOR_SPEED = key if key in _SPEED_PRESETS else "natural"
+
+
+def get_cursor_speed() -> str:
+    return _CURSOR_SPEED
+
+
+def _auto_glide_params(dist: float, speed: str | None = None) -> tuple[float, int, float]:
+    """Return `(duration_s, steps, arc_px)` scaled by distance and speed preset."""
+    min_d, max_d, ratio, max_arc = _SPEED_PRESETS.get((speed or _CURSOR_SPEED).lower(), _SPEED_PRESETS["natural"])
+    frac = max(0.0, min(1.0, dist / 1400.0))
+    dur = min_d + (max_d - min_d) * frac
+    steps = max(8, min(32, round(dur / 0.015)))
+    arc = min(max_arc, dist * ratio) if dist >= 60.0 else 0.0
+    return dur, steps, arc
+
+
+def get_window_rect(hwnd: int) -> tuple[int, int, int, int] | None:
+    """Return `(left, top, right, bottom)` in physical pixels for `hwnd`, or None."""
+    if _user32 is None or not hwnd or not _is_valid_window(hwnd):
+        return None
+    with PhysicalPixels():
+        rect = (ctypes.c_long * 4)()
+        if not _user32.GetWindowRect(int(hwnd), ctypes.byref(rect)):
+            return None
+        return int(rect[0]), int(rect[1]), int(rect[2]), int(rect[3])
+
+
+def restore_window_rect(hwnd: int, rect: tuple[int, int, int, int]) -> bool:
+    """Restore `hwnd` to an exact `(left, top, right, bottom)` physical pixel rectangle."""
+    if _user32 is None or not hwnd or not _is_valid_window(hwnd):
+        return False
+    left, top, right, bottom = (int(v) for v in rect)
+    w, h = right - left, bottom - top
+    if w < 40 or h < 40:
+        return False
+    with PhysicalPixels():
+        return bool(_user32.MoveWindow(int(hwnd), left, top, w, h, True))
+
+
+_mouse_u32 = None
+
+
+def _call_send_input(inputs: list) -> int:
+    """Invoke Win32 SendInput for `windows.INPUT` without mutating `_user32.SendInput.argtypes`."""
+    global _mouse_u32
+    from .windows import INPUT
+
+    if _mouse_u32 is None:
+        u = ctypes.WinDLL("user32", use_last_error=True)
+        u.SendInput.argtypes = [wintypes.UINT, ctypes.POINTER(INPUT), ctypes.c_int]
+        u.SendInput.restype = wintypes.UINT
+        _mouse_u32 = u
+    arr = (INPUT * len(inputs))(*inputs)
+    return int(_mouse_u32.SendInput(len(inputs), arr, ctypes.sizeof(INPUT)))
+
+
+def _send_tagged_move(x: int, y: int) -> bool:
+    """Move cursor to physical screen `(x, y)` via SendInput tagged with `OUR_TAG`."""
     if _user32 is None:
-        return
+        return False
+    try:
+        from .windows import (
+            MOUSEEVENTF_ABSOLUTE,
+            MOUSEEVENTF_MOVE,
+            MOUSEEVENTF_VIRTUALDESK,
+            SM_CXVIRTUALSCREEN,
+            SM_CYVIRTUALSCREEN,
+            SM_XVIRTUALSCREEN,
+            SM_YVIRTUALSCREEN,
+            _mouse_input,
+            normalize_absolute,
+        )
+
+        left = int(_user32.GetSystemMetrics(SM_XVIRTUALSCREEN))
+        top = int(_user32.GetSystemMetrics(SM_YVIRTUALSCREEN))
+        width = int(_user32.GetSystemMetrics(SM_CXVIRTUALSCREEN))
+        height = int(_user32.GetSystemMetrics(SM_CYVIRTUALSCREEN))
+        if width <= 1 or height <= 1:
+            return bool(_user32.SetCursorPos(int(x), int(y)))
+        nx, ny = normalize_absolute(float(x), float(y), left, top, width, height)
+        inp = _mouse_input(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, nx, ny)
+        if _call_send_input([inp]) == 1:
+            return True
+    except Exception:
+        pass
+    return bool(_user32.SetCursorPos(int(x), int(y)))
+
+
+def _send_tagged_click() -> bool:
+    """Send a left mouse click tagged with `OUR_TAG` via SendInput (falls back to mouse_event)."""
+    if _user32 is None:
+        return False
+    try:
+        from .windows import MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, _mouse_input
+
+        sent = _call_send_input([_mouse_input(MOUSEEVENTF_LEFTDOWN)])
+        time.sleep(0.04)
+        sent += _call_send_input([_mouse_input(MOUSEEVENTF_LEFTUP)])
+        if sent == 2:
+            return True
+    except Exception:
+        pass
+    _user32.mouse_event(0x0002, 0, 0, 0, OUR_TAG)  # LEFTDOWN
+    time.sleep(0.04)
+    _user32.mouse_event(0x0004, 0, 0, 0, OUR_TAG)  # LEFTUP
+    return True
+
+
+def glide_cursor(
+    x: int,
+    y: int,
+    dur: float | None = None,
+    steps: int | None = None,
+    stop_check=None,
+    *,
+    arc: bool = True,
+) -> bool:
+    """Smoothly glide the cursor to `(x, y)` in physical screen pixels.
+
+    Scales duration and a gentle quadratic Bezier arc by travel distance and
+    the active `cursor_speed` preset (`fast`, `natural`, `demo`). Uses tagged
+    `SendInput` events so `UserInputMonitor` ignores agent motion, and checks
+    `stop_check()` on every step for immediate `Esc x2` cancellation.
+    """
+    if _user32 is None:
+        return False
+    if stop_check is not None and stop_check():
+        return False
     with PhysicalPixels():
         p = (ctypes.c_long * 2)()
         _user32.GetCursorPos(ctypes.byref(p))
-        sx, sy = p[0], p[1]
-        n = max(1, steps)
-        dt = dur / n
-        for i in range(1, n + 1):
-            t = i / n
+        sx, sy = int(p[0]), int(p[1])
+        tx, ty = int(x), int(y)
+        dx, dy = tx - sx, ty - sy
+        dist = math.hypot(dx, dy)
+        if dist <= 2.5:
+            return True
+
+        auto_dur, auto_steps, auto_arc = _auto_glide_params(dist)
+        use_dur = auto_dur if dur is None else max(0.0, float(dur))
+        use_steps = auto_steps if steps is None else max(1, int(steps))
+        arc_px = auto_arc if (arc and dist >= 60.0) else 0.0
+
+        # Quadratic Bezier control point offset slightly perpendicular to travel line.
+        if arc_px > 0.0 and dist > 0.0:
+            nx, ny = -dy / dist, dx / dist
+            sign = 1.0 if (dx >= 0) else -1.0
+            cx = (sx + tx) * 0.5 + nx * arc_px * sign
+            cy = (sy + ty) * 0.5 + ny * arc_px * sign
+        else:
+            cx, cy = (sx + tx) * 0.5, (sy + ty) * 0.5
+
+        dt = use_dur / use_steps
+        for i in range(1, use_steps + 1):
+            if stop_check is not None and stop_check():
+                return False
+            t = i / use_steps
             e = t * t * (3 - 2 * t)
-            _user32.SetCursorPos(int(sx + (x - sx) * e), int(sy + (y - sy) * e))
-            if dt > 0:
+            inv = 1.0 - e
+            px = inv * inv * sx + 2.0 * inv * e * cx + e * e * tx
+            py = inv * inv * sy + 2.0 * inv * e * cy + e * e * ty
+            _send_tagged_move(round(px), round(py))
+            if dt > 0 and i < use_steps:
                 time.sleep(dt)
+    return True
 
 
-def glide_click(x: int, y: int, dur: float = 0.30) -> None:
-    """Smoothly glide to `(x, y)` and perform a real left click."""
+def glide_to_window(
+    hwnd: int = 0,
+    dur: float | None = None,
+    steps: int | None = None,
+    stop_check=None,
+) -> bool:
+    """Smoothly glide the cursor to the center of `hwnd` (or the foreground window)."""
+    if _user32 is None or not _VISIBLE_CURSOR:
+        return False
+    if stop_check is not None and stop_check():
+        return False
+    target = int(hwnd or 0)
+    if target <= 0:
+        try:
+            target = int(_user32.GetForegroundWindow() or 0)
+        except Exception:
+            return False
+    rect = get_window_rect(target)
+    if rect is None:
+        return False
+    left, top, right, bottom = rect
+    if right - left < 40 or bottom - top < 40:
+        return False
+    cx = left + (right - left) // 2
+    cy = top + (bottom - top) // 2
+    return glide_cursor(cx, cy, dur=dur, steps=steps, stop_check=stop_check)
+
+
+def glide_to_new_window(
+    before_hwnd: int = 0,
+    timeout_s: float = 1.4,
+    stop_check=None,
+) -> int:
+    """Wait briefly for a new foreground window (different from `before_hwnd`) and glide to it."""
+    if _user32 is None or not _VISIBLE_CURSOR:
+        return 0
+    deadline = time.monotonic() + max(0.0, float(timeout_s))
+    target = 0
+    while True:
+        if stop_check is not None and stop_check():
+            return 0
+        try:
+            cur = int(_user32.GetForegroundWindow() or 0)
+        except Exception:
+            cur = 0
+        if cur and cur != int(before_hwnd or 0) and _is_valid_window(cur):
+            target = cur
+            break
+        if time.monotonic() >= deadline:
+            target = cur if (cur and _is_valid_window(cur)) else 0
+            break
+        time.sleep(0.05)
+    if target:
+        glide_to_window(target, stop_check=stop_check)
+    return target
+
+
+def glide_click(x: int, y: int, dur: float = 0.30, stop_check=None) -> bool:
+    """Smoothly glide to `(x, y)` and perform a real tagged left click."""
     if _user32 is None:
-        return
-    glide_cursor(x, y, dur=dur, steps=18)
+        return False
+    if not glide_cursor(x, y, dur=dur, steps=18, stop_check=stop_check):
+        return False
     with PhysicalPixels():
         time.sleep(0.05)
-        _user32.mouse_event(0x0002, 0, 0, 0, OUR_TAG)  # LEFTDOWN
-        time.sleep(0.04)
-        _user32.mouse_event(0x0004, 0, 0, 0, OUR_TAG)  # LEFTUP
+        if stop_check is not None and stop_check():
+            return False
+        return _send_tagged_click()

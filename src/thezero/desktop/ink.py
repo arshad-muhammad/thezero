@@ -114,7 +114,15 @@ class HighlightOverlay:
                         x, y = int(a.get("x", 40)), int(a.get("y", 40))
                         txt = str(a.get("text") or a.get("label") or "")[:80]
                         if txt:
-                            canvas.create_text(x, y, text=txt, fill=color, font=("Segoe UI Semibold", 13), anchor="nw")
+                            tid = canvas.create_text(
+                                x + 6, y + 3, text=txt, fill="#FFFFFF", font=("Segoe UI Semibold", 11), anchor="nw"
+                            )
+                            bb = canvas.bbox(tid)
+                            if bb:
+                                bg = canvas.create_rectangle(
+                                    bb[0] - 6, bb[1] - 3, bb[2] + 6, bb[3] + 3, fill=color, outline=""
+                                )
+                                canvas.tag_lower(bg, tid)
                 if clear_at and time.monotonic() >= clear_at:
                     canvas.delete("all")
                     with self._lock:

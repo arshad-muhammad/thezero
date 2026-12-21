@@ -52,7 +52,15 @@ class SceneSnapshot:
         if self.focused_name or self.focused_role:
             focus = f"{self.focused_role} {self.focused_name[:40]!r}".strip()
             parts.append(f"focus={focus}")
-        return " | ".join(parts)
+        joined = " | ".join(parts)
+        if joined:
+            try:
+                from ..memory_store import scan_untrusted_text
+
+                return scan_untrusted_text(joined)
+            except Exception:
+                return joined
+        return joined
 
 
 @dataclass(frozen=True)

@@ -45,6 +45,7 @@ class Executor:
         self.pointer: tuple[float, float] | None = None
         self.pressed_at: tuple[float, float] | None = None
         self.on_highlight: Callable[[str, dict], None] | None = None
+        self.glide_cursor: bool = False
 
     async def execute(self, cmd: Command, frame: Frame | None) -> ExecResult:
         res = ExecResult(cmd)
@@ -75,6 +76,33 @@ class Executor:
                                     time_budget_s=0.22,
                                 )
                                 if uia_res is not None:
+                                    if self.glide_cursor and not self.killswitch.stopped:
+                                        rx = float(uia_res.get("x") or el.get("x") or 0.0)
+                                        ry = float(uia_res.get("y") or el.get("y") or 0.0)
+                                        rw = float(uia_res.get("w") or el.get("w") or 0.0)
+                                        rh = float(uia_res.get("h") or el.get("h") or 0.0)
+                                        if rw > 0 and rh > 0:
+                                            gx, gy = int(rx + rw / 2), int(ry + rh / 2)
+                                            if self.on_highlight is not None:
+                                                try:
+                                                    self.on_highlight("circle", {"x": gx, "y": gy, "r": 20})
+                                                    if el_title:
+                                                        self.on_highlight(
+                                                            "label",
+                                                            {"x": gx + 22, "y": max(8, gy - 12), "text": el_title[:24]},
+                                                        )
+                                                except Exception:
+                                                    pass
+                                            from . import windows_layout
+
+                                            await asyncio.to_thread(
+                                                windows_layout.glide_cursor,
+                                                gx,
+                                                gy,
+                                                None,
+                                                None,
+                                                lambda: self.killswitch.stopped,
+                                            )
                                     res.posted_t = self.clock.now()
                                     res.injected = True
                                     return res
@@ -108,7 +136,24 @@ class Executor:
 
                 try:
                     target = cmd.args.get("text") or cmd.args.get("target", "")
+                    before_hwnd = 0
+                    if self.glide_cursor:
+                        try:
+                            import ctypes
+
+                            before_hwnd = int(ctypes.WinDLL("user32", use_last_error=True).GetForegroundWindow() or 0)
+                        except Exception:
+                            before_hwnd = 0
                     res.opened_app = await asyncio.to_thread(open_target_windows, target)
+                    if self.glide_cursor and not self.killswitch.stopped:
+                        from . import windows_layout
+
+                        await asyncio.to_thread(
+                            windows_layout.glide_to_new_window,
+                            before_hwnd,
+                            1.0,
+                            lambda: self.killswitch.stopped,
+                        )
                     res.posted_t = self.clock.now()
                     res.injected = True
                 except Exception as exc:
@@ -305,6 +350,28 @@ class Executor:
             if self.killswitch.stopped:
                 res.error = "stopped by kill switch"
                 break
+            if (
+                self.live
+                and self.glide_cursor
+                and sys.platform == "win32"
+                and getattr(self.backend, "name", "") == "sendinput"
+                and ev.kind == "mouse_move"
+                and ev.x is not None
+                and ev.y is not None
+            ):
+                from . import windows_layout
+
+                ok = await asyncio.to_thread(
+                    windows_layout.glide_cursor,
+                    int(ev.x),
+                    int(ev.y),
+                    None,
+                    None,
+                    lambda: self.killswitch.stopped,
+                )
+                if not ok and self.killswitch.stopped:
+                    res.error = "stopped by kill switch"
+                    break
             self.backend.post(ev)
             posted = index
             if self.live and ev.kind == "unicode":

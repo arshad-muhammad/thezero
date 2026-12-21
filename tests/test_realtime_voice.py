@@ -316,3 +316,92 @@ def test_enqueue_drop_oldest_never_raises_queue_full():
         assert items == [b"\x03", b"\x04", b"\x05"]
 
     asyncio.run(check())
+
+
+def test_noise_rejection_adaptive_pause_and_hallucination_filter():
+    from thezero.audio.utterance import is_hallucination_or_filler
+    from thezero.audio.vad import is_speech_like
+
+    # 1. Low-frequency desk thump (high crest + very low ZCR) is rejected.
+    n = 1600
+    thump_samples = [0] * n
+    thump_samples[100] = 18000
+    thump_samples[101] = 16000
+    thump_samples[102] = 12000
+    thump_samples[103] = 8000
+    for i in range(104, 140):
+        thump_samples[i] = 200
+    thump = struct.pack(f"<{n}h", *thump_samples)
+    assert is_speech_like(thump) is False
+
+    # 2. Short noise burst (< min_speech_ms) does not emit an utterance `end`.
+    cvad = ConversationVAD(rate=16000, start_ms=120, min_speech_ms=260, base_hangover_ms=300)
+    raw = _pcm_tone(180, amp=6000) + _pcm_silence(500)
+    step = 16000 * 30 // 1000 * 2
+    ends = []
+    for i in range(0, len(raw), step):
+        ends.extend(e for e in cvad.feed(raw[i : i + step]) if e.kind == "end")
+    assert ends == []
+
+    # 3. ConversationVAD waits longer by default (850 ms base, 1800 ms incomplete).
+    defaults = ConversationVAD()
+    assert defaults.base_hangover_ms >= 850
+    assert defaults.extended_hangover_ms >= 1800
+    assert defaults.start_ms >= 180
+
+    # 4. Incomplete filler & action verb partials extend pause timer.
+    for phrase in ("open", "open chrome uh", "search for um", "move notepad...", "click"):
+        assert looks_incomplete(phrase) is True, phrase
+
+    # 5. Hallucinations & stray fillers are ignored, real commands never blocked.
+    for garbage in (
+        "Thanks for watching.",
+        "Please subscribe!",
+        "um",
+        "uh hmm",
+        "yeah",
+        "okay",
+        "you",
+        "[BLANK_AUDIO]",
+        "...",
+        "a",
+    ):
+        assert is_hallucination_or_filler(garbage) is True, garbage
+        it = classify_utterance(garbage, ConversationMemory(), platform="windows")
+        assert it.kind == "ignore", (garbage, it)
+
+    for real in ("open Chrome", "next tab", "stop", "undo that", "mute", "summarize this page"):
+        assert is_hallucination_or_filler(real) is False, real
+        it = classify_utterance(real, ConversationMemory(), platform="windows")
+        assert it.kind != "ignore", (real, it)
+
+
+def test_continuous_controller_ignores_hallucinations_without_executing():
+    cloud = _StubSTT(
+        "gemini:gemini-3.1-flash-lite",
+        lambda _p, _r, c: asyncio.sleep(0, result="Thanks for watching." if c == 1 else "open notepad"),
+    )
+    hybrid = HybridSTT(primary=cloud, fallback=None, allow_cloud_in_active=True)
+    intents: list[VoiceIntent] = []
+
+    ctrl = ContinuousVoiceController(
+        hybrid_stt=hybrid,
+        start_active=True,
+        partial_every_s=5.0,
+        on_intent=lambda it: intents.append(it),
+    )
+
+    def _utt():
+        raw = _pcm_tone(360, amp=6000) + _pcm_silence(950)
+        step = 16000 * 30 // 1000 * 2
+        return [raw[i : i + step] for i in range(0, len(raw), step) if len(raw[i : i + step]) == step]
+
+    async def gen():
+        for chunk in _utt() + _utt():
+            yield chunk, 16000
+
+    asyncio.run(ctrl.run(gen()))
+    # First utterance ("Thanks for watching.") MUST be dropped silently.
+    assert len(intents) == 1
+    assert intents[0].text == "open notepad"
+    assert all("thanks for watching" not in t.text.lower() for t in ctrl.memory.turns)

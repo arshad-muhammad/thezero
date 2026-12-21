@@ -214,6 +214,11 @@ def switch_to_tab(query: str, hwnd: int = 0) -> dict[str, Any]:
         windows_layout.glide_click(cx, cy, dur=0.14)
         activated = True
     if activated:
+        if tab.rect[2] > 0 and tab.rect[3] > 0 and windows_layout.visible_cursor_enabled():
+            # If UIA switched the tab directly, still glide the pointer to it when enabled.
+            cx = tab.rect[0] + tab.rect[2] // 2
+            cy = tab.rect[1] + tab.rect[3] // 2
+            windows_layout.glide_cursor(cx, cy, dur=0.18, steps=12)
         return {"ok": True, "title": tab.title, "hwnd": tab.hwnd, "index": tab.index}
     return {"ok": False, "error": f"Found tab {tab.title!r}, but could not activate it."}
 

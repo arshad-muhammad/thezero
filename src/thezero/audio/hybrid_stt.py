@@ -21,6 +21,7 @@ def is_local_spec(spec: str) -> bool:
 
 _TRAILING_CONTINUATION = frozenset(
     {
+        # Conjunctions, prepositions, articles, possessives
         "and",
         "then",
         "or",
@@ -43,17 +44,48 @@ _TRAILING_CONTINUATION = frozenset(
         "this",
         "my",
         "your",
+        # Thinking fillers (user is mid-sentence deciding what to say)
+        "uh",
+        "um",
+        "erm",
+        "er",
+        "hmm",
+        "like",
+        "well",
+        # Unfinished action verbs awaiting their target
+        "open",
+        "launch",
+        "click",
+        "tap",
+        "search",
+        "find",
+        "google",
+        "play",
+        "move",
+        "put",
+        "snap",
+        "type",
+        "write",
+        "switch",
+        "close",
+        "remind",
+        "remember",
+        "go",
+        "show",
+        "tell",
+        "read",
+        "scroll",
     }
 )
 _DUP_PHRASE = re.compile(r"\b(\w+(?:\s+\w+){0,3})\s+\1\b", re.I)
 
 
 def looks_incomplete(text: str) -> bool:
-    """True when a live partial ends on a conjunction, preposition, or article."""
+    """True when a live partial ends on a conjunction, filler, or unfinished action verb."""
     cleaned = clean_transcript(text).strip()
     if not cleaned:
         return False
-    if cleaned.endswith((",", "...")):
+    if cleaned.endswith((",", "...", "…", "-")):
         return True
     last = re.sub(r"[^\w'-]", "", cleaned.split()[-1]).lower()
     return last in _TRAILING_CONTINUATION

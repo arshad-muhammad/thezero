@@ -485,11 +485,16 @@ async def _open_web(
         if hwnd:
             ok = await asyncio.to_thread(windows_layout.navigate, hwnd, urls[0])
             if ok:
+                if sys.platform == "win32" and windows_layout.visible_cursor_enabled():
+                    await asyncio.to_thread(windows_layout.glide_to_window, hwnd, 0.20, 12)
                 return True, "", [hwnd]
     out = await asyncio.to_thread(windows_layout.open_tiled, len(urls), urls, "", 12.0, reuse)
     if out.get("status") == "failed":
         return False, str(out.get("error") or "Could not open websites."), []
-    return True, "", list(out.get("hwnds") or [])
+    hwnds = list(out.get("hwnds") or [])
+    if hwnds and sys.platform == "win32" and windows_layout.visible_cursor_enabled():
+        await asyncio.to_thread(windows_layout.glide_to_window, int(hwnds[-1]), 0.22, 12)
+    return True, "", hwnds
 
 
 async def _handle_media(text: str) -> str | None:
@@ -535,6 +540,10 @@ async def _handle_calc(text: str) -> str | None:
     value = app_launch.eval_expr(expr)
     if not ok:
         return "I opened Calculator, but Windows did not let me type into it."
+    if sys.platform == "win32" and windows_layout.visible_cursor_enabled():
+        hwnd = await asyncio.to_thread(windows_layout.find_window_exact, "Calculator")
+        if hwnd:
+            await asyncio.to_thread(windows_layout.glide_to_window, hwnd)
     return f"{value}. It's on the calculator." if value else "Typed it into the calculator."
 
 
@@ -609,12 +618,50 @@ async def _handle_type_into(text: str) -> str | None:
     return msg if ok else None
 
 
+_UNDO = re.compile(
+    r"^(?:please\s+)?(?:undo(?:\s+(?:that|it|last\s+action|my\s+last\s+action))?|revert(?:\s+that)?|restore\s+(?:that\s+)?(?:window|tab))[.!]*$",
+    re.I,
+)
+
+
+async def _handle_undo(text: str, history: Any | None) -> str | None:
+    if history is None or not hasattr(history, "pop_undo"):
+        return None
+    if not _UNDO.match(strip_wake(text).strip()):
+        return None
+    entry = history.pop_undo()
+    if entry is None:
+        return "Nothing to undo right now."
+    if entry.kind == "move_window" and entry.hwnd and entry.rect is not None:
+        ok = await asyncio.to_thread(windows_layout.restore_window_rect, entry.hwnd, entry.rect)
+        if ok:
+            if sys.platform == "win32" and windows_layout.visible_cursor_enabled():
+                await asyncio.to_thread(windows_layout.glide_to_window, entry.hwnd)
+            return f"Restored {entry.label or 'window'} to its previous position."
+        return "Couldn't restore that window's previous position."
+    if entry.kind == "close_tab":
+        hwnd = entry.hwnd if (entry.hwnd and windows_layout._is_valid_window(entry.hwnd)) else windows_layout.LAST_BROWSER_HWND
+        if hwnd and windows_layout._is_valid_window(hwnd):
+            await asyncio.to_thread(windows_layout.focus_window, hwnd)
+            await asyncio.sleep(0.06)
+        await asyncio.to_thread(windows_layout.send_key, "ctrl", "shift", "t")
+        if hwnd and sys.platform == "win32" and windows_layout.visible_cursor_enabled():
+            await asyncio.to_thread(windows_layout.glide_to_window, hwnd)
+        return f"Reopened closed tab{f': {entry.label}' if entry.label else ''}."
+    if entry.kind == "clipboard_set":
+        ok = await asyncio.to_thread(windows_layout.set_clipboard, entry.previous_text)
+        return "Restored the previous clipboard text." if ok else "Couldn't restore clipboard."
+    return "Couldn't undo that action."
+
+
 async def _handle_open_file(text: str) -> str | None:
     m = _OPEN_FILE.match(_norm_clause(text))
     if not m:
         return None
     out = await asyncio.to_thread(app_launch.open_local_file, m.group(1))
     if out.get("status") == "opened":
+        if sys.platform == "win32" and windows_layout.visible_cursor_enabled():
+            await asyncio.to_thread(windows_layout.glide_to_new_window, 0, 0.8)
         return f"Opened {out.get('name', 'file')}."
     return None
 
@@ -646,7 +693,7 @@ async def _handle_screen_pick(text: str, provider: Any | None, *, live: bool = T
     return await _handle_play_named(words)
 
 
-async def _handle_chain(text: str) -> str | None:
+async def _handle_chain(text: str, history: Any | None = None) -> str | None:
     clauses = split(text)
     if not clauses:
         return None
@@ -773,13 +820,20 @@ async def _handle_chain(text: str) -> str | None:
         else:
             errors.append("Couldn't type into Calculator")
 
-    # Apply moves/swaps last
+    # Apply moves/swaps last (saving previous rect for undo)
+    last_moved_hwnd = 0
     for mv in moves:
         h = await asyncio.to_thread(windows_layout.find_by_title, mv["name"], 1.5)
+        prev_rect = await asyncio.to_thread(windows_layout.get_window_rect, h) if h else None
         if h and await asyncio.to_thread(windows_layout.move_to, h, mv["region"]):
+            last_moved_hwnd = h
+            if history is not None and prev_rect is not None and hasattr(history, "push_undo"):
+                history.push_undo("move_window", label=_nice(mv["name"]), hwnd=h, rect=prev_rect)
             said.append(f"Moved {_nice(mv['name'])} to the {mv['region']}")
         else:
             errors.append(f"Couldn't find a {mv['name']} window")
+    if last_moved_hwnd and sys.platform == "win32" and windows_layout.visible_cursor_enabled():
+        await asyncio.to_thread(windows_layout.glide_to_window, last_moved_hwnd)
 
     if errors:
         return "; ".join(errors + said) + "."
@@ -863,7 +917,7 @@ _FORGET = re.compile(
 )
 
 
-async def _handle_browser_tabs(text: str) -> str | None:
+async def _handle_browser_tabs(text: str, history: Any | None = None) -> str | None:
     from .act import browser_tabs
 
     clean = strip_wake(text).strip()
@@ -875,6 +929,14 @@ async def _handle_browser_tabs(text: str) -> str | None:
         if query.lower() not in {"this", "that", "the", "current"}:
             out = await asyncio.to_thread(browser_tabs.close_tab, query)
             if out.get("ok"):
+                if history is not None and hasattr(history, "push_undo"):
+                    history.push_undo(
+                        "close_tab",
+                        label=str(out.get("title") or query),
+                        hwnd=int(out.get("hwnd") or 0),
+                    )
+                if sys.platform == "win32" and windows_layout.visible_cursor_enabled():
+                    await asyncio.to_thread(windows_layout.glide_to_window, int(out.get("hwnd") or 0))
                 return f"Closed tab: {out.get('title', query)}."
             return str(out.get("error") or f"Could not find a tab matching {query}.")
     m = _SWITCH_TAB.match(clean)
@@ -1055,6 +1117,11 @@ async def try_handle_fast(
     if sys.platform != "win32" or not live:
         return None
 
+    # 0.4 Quick undo ("undo that", "revert", "restore window")
+    undo_reply = await _handle_undo(raw, history)
+    if undo_reply is not None:
+        return undo_reply
+
     # 0.5 Context follow-ups ("put that on the left", "search that on youtube instead", "open it again")
     fu_reply = await _handle_followup(raw, history)
     if fu_reply is not None:
@@ -1063,11 +1130,13 @@ async def try_handle_fast(
     # 1. Tiling intents & follow-ups ("open 4 browsers", "top left YouTube")
     tiled = await tile_intent.try_handle(raw, live=live)
     if tiled is not None:
+        if sys.platform == "win32" and windows_layout.visible_cursor_enabled() and windows_layout.LAST_TILED:
+            await asyncio.to_thread(windows_layout.glide_to_window, int(windows_layout.LAST_TILED[0]))
         return tiled
 
     # 2. Pure single-command helpers (tabs, global media, video keys, calc, YouTube, typing, files)
     for fn in (
-        lambda: _handle_browser_tabs(raw),
+        lambda: _handle_browser_tabs(raw, history),
         lambda: _handle_global_media(raw),
         lambda: _handle_media(raw),
         lambda: _handle_calc(raw),
@@ -1081,7 +1150,7 @@ async def try_handle_fast(
             return res
 
     # 3. Chained spoken commands (no LLM!)
-    chained = await _handle_chain(raw)
+    chained = await _handle_chain(raw, history)
     if chained is not None:
         if history is not None:
             clauses = split(raw)
@@ -1110,8 +1179,11 @@ async def try_handle_fast(
         ):
             out = await asyncio.to_thread(app_launch.open_app, target)
             if out.get("status") == "opened":
+                hwnd = int(out.get("hwnd") or 0)
+                if sys.platform == "win32" and windows_layout.visible_cursor_enabled():
+                    await asyncio.to_thread(windows_layout.glide_to_window, hwnd, 0.24, 14)
                 if history is not None:
-                    history.record("app", target=str(out.get("app") or target), hwnd=int(out.get("hwnd") or 0), command=raw)
+                    history.record("app", target=str(out.get("app") or target), hwnd=hwnd, command=raw)
                 return f"Opening {out.get('app', target)}."
 
     # 5. Two-stage vision screen click ("click the first video", "open the second one")

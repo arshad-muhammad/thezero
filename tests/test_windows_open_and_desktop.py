@@ -91,6 +91,10 @@ def test_floating_overlay_builds_cleanly(tmp_path, monkeypatch):
     assert ov.confirm_row.winfo_y() + ov.confirm_row.winfo_height() <= ov.root.winfo_height()
     assert ov.input_row.winfo_y() + ov.input_row.winfo_height() <= ov.root.winfo_height()
     ov.root.destroy()
+    import gc
+
+    del ov
+    gc.collect()
 
 
 def test_desktop_api_ping_endpoint(tmp_path, monkeypatch):

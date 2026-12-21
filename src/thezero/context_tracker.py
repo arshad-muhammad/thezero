@@ -27,9 +27,49 @@ class ActionEvent:
     at: float = field(default_factory=time.monotonic)
 
 
+@dataclass
+class UndoEntry:
+    kind: str  # move_window | close_tab | clipboard_set
+    label: str = ""
+    hwnd: int = 0
+    rect: tuple[int, int, int, int] | None = None
+    previous_text: str = ""
+    at: float = field(default_factory=time.monotonic)
+
+
 class ActionHistory:
-    def __init__(self, maxlen: int = 12) -> None:
+    def __init__(self, maxlen: int = 12, undo_maxlen: int = 10) -> None:
         self._events: deque[ActionEvent] = deque(maxlen=maxlen)
+        self._undo: deque[UndoEntry] = deque(maxlen=undo_maxlen)
+
+    def push_undo(
+        self,
+        kind: str,
+        *,
+        label: str = "",
+        hwnd: int = 0,
+        rect: tuple[int, int, int, int] | None = None,
+        previous_text: str = "",
+    ) -> UndoEntry:
+        entry = UndoEntry(
+            kind=kind,
+            label=label.strip(),
+            hwnd=int(hwnd or 0),
+            rect=tuple(int(v) for v in rect) if rect is not None else None,
+            previous_text=previous_text,
+        )
+        self._undo.append(entry)
+        return entry
+
+    def pop_undo(self) -> UndoEntry | None:
+        if not self._undo:
+            return None
+        return self._undo.pop()
+
+    def peek_undo(self) -> UndoEntry | None:
+        if not self._undo:
+            return None
+        return self._undo[-1]
 
     def record(
         self,

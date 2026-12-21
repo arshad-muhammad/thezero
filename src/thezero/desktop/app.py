@@ -230,6 +230,17 @@ _DASHBOARD_HTML = """<!doctype html>
           <option value="false">Auto-run Return &amp; clicks (hard deny &amp; Close still ask)</option>
           <option value="true">Ask before every Return / Send / Delete</option>
         </select>
+        <label for="visibleCursor">Cursor Movement</label>
+        <select id="visibleCursor">
+          <option value="true">On — smoothly glide cursor to clicks, selections &amp; opened windows</option>
+          <option value="false">Off — instant actions without cursor animation</option>
+        </select>
+        <label for="cursorSpeed">Cursor Speed</label>
+        <select id="cursorSpeed">
+          <option value="fast">Fast (snappy daily driving)</option>
+          <option value="natural">Natural (distance-scaled smooth arc)</option>
+          <option value="demo">Demo / Slow (easy to follow on screen)</option>
+        </select>
         <div class="row">
           <button class="btn btn-ghost" onclick="saveConfig()">Apply Mode</button>
         </div>
@@ -308,6 +319,8 @@ _DASHBOARD_HTML = """<!doctype html>
       document.getElementById("companionMode").value = data.settings.companion_mode || "standard";
       document.getElementById("liveProvider").value = data.settings.live_provider || "gemini-live:gemini-4-live";
       document.getElementById("confirmations").value = String(data.settings.confirmations === true);
+      document.getElementById("visibleCursor").value = String(data.settings.visible_cursor !== false);
+      document.getElementById("cursorSpeed").value = data.settings.cursor_speed || "natural";
       const saved = data.saved_vendors.length ? "Saved keys: " + data.saved_vendors.join(", ") : "No API keys saved yet.";
       document.getElementById("keyStatus").textContent = saved + (data.settings.account_email ? " · Account: " + data.settings.account_email : "");
       refreshBrainPanels();
@@ -398,6 +411,8 @@ _DASHBOARD_HTML = """<!doctype html>
         companion_mode: document.getElementById("companionMode").value,
         live_provider: document.getElementById("liveProvider").value.trim() || "gemini-live:gemini-4-live",
         confirmations: document.getElementById("confirmations").value === "true",
+        visible_cursor: document.getElementById("visibleCursor").value === "true",
+        cursor_speed: document.getElementById("cursorSpeed").value || "natural",
         vendor,
         api_key: apiKey,
       };
@@ -582,6 +597,10 @@ def _make_handler(overlay: FloatingOverlay):
                 if vendor and api_key:
                     save_key(vendor, api_key)
                 saved = save_settings(body)
+                from ..act import windows_layout
+
+                windows_layout.set_visible_cursor(bool(saved.get("visible_cursor", True)))
+                windows_layout.set_cursor_speed(str(saved.get("cursor_speed", "natural")))
                 apply_keys_to_env(overwrite=bool(api_key))
                 if overlay.root is not None:
                     overlay.root.after(0, lambda: overlay.mode_var.set(str(saved.get("mode", "live")).upper()))

@@ -76,23 +76,39 @@ class MemoryStore:
     def __init__(self, path: Path) -> None:
         self.path = path
         self._lock = threading.Lock()
+        self._conn: sqlite3.Connection | None = None
         self._has_fts = False
         self._init_db()
 
-    def _connect(self) -> sqlite3.Connection:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(str(self.path), timeout=5.0)
-        conn.row_factory = sqlite3.Row
-        return conn
+    def _get_conn(self) -> sqlite3.Connection:
+        if self._conn is None:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            conn = sqlite3.connect(str(self.path), timeout=5.0, check_same_thread=False)
+            conn.row_factory = sqlite3.Row
+            try:
+                conn.execute("PRAGMA journal_mode=WAL")
+                conn.execute("PRAGMA synchronous=NORMAL")
+            except sqlite3.OperationalError:
+                pass
+            self._conn = conn
+        return self._conn
+
+    def close(self) -> None:
+        with self._lock:
+            if self._conn is not None:
+                self._conn.close()
+                self._conn = None
 
     def _init_db(self) -> None:
-        with self._lock, self._connect() as conn:
+        with self._lock:
+            conn = self._get_conn()
             conn.executescript(_SCHEMA)
             try:
                 conn.executescript(_FTS_SCHEMA)
                 self._has_fts = True
             except sqlite3.OperationalError:
                 self._has_fts = False
+            conn.commit()
 
     def remember(
         self,
@@ -111,7 +127,8 @@ class MemoryStore:
         mid = f"mem_{uuid.uuid4().hex[:10]}"
         key = (fact_key or "").strip().lower()
 
-        with self._lock, self._connect() as conn:
+        with self._lock:
+            conn = self._get_conn()
             if status == "active" and key:
                 old_rows = conn.execute(
                     "SELECT id FROM memories WHERE fact_key = ? AND status = 'active' AND invalid_at IS NULL",
@@ -134,6 +151,7 @@ class MemoryStore:
                     "INSERT INTO memories_fts (id, content, category, fact_key) VALUES (?, ?, ?, ?)",
                     (mid, clean, category, key),
                 )
+            conn.commit()
         return {"id": mid, "status": status, "fact_key": key, "content": clean}
 
     def forget(self, key_or_id: str) -> int:
@@ -141,7 +159,8 @@ class MemoryStore:
         if not target:
             return 0
         now = time.time()
-        with self._lock, self._connect() as conn:
+        with self._lock:
+            conn = self._get_conn()
             rows = conn.execute(
                 "SELECT id FROM memories WHERE status = 'active' AND (id = ? OR fact_key = ? OR lower(content) LIKE ?)",
                 (target, target.lower(), f"%{target.lower()}%"),
@@ -151,10 +170,12 @@ class MemoryStore:
                 conn.execute("UPDATE memories SET status = 'deleted', invalid_at = ? WHERE id = ?", (now, rid))
                 if self._has_fts:
                     conn.execute("DELETE FROM memories_fts WHERE id = ?", (rid,))
+            conn.commit()
             return len(rows)
 
     def list_active(self, *, limit: int = 50) -> list[dict[str, Any]]:
-        with self._lock, self._connect() as conn:
+        with self._lock:
+            conn = self._get_conn()
             rows = conn.execute(
                 "SELECT id, fact_key, content, category, source, valid_from FROM memories "
                 "WHERE status = 'active' AND invalid_at IS NULL ORDER BY valid_from DESC LIMIT ?",
@@ -164,7 +185,8 @@ class MemoryStore:
 
     def search(self, query: str, *, limit: int = 6) -> list[dict[str, Any]]:
         tokens = [w for w in re.findall(r"[a-zA-Z0-9]+", (query or "").lower()) if len(w) >= 2]
-        with self._lock, self._connect() as conn:
+        with self._lock:
+            conn = self._get_conn()
             if not tokens:
                 rows = conn.execute(
                     "SELECT id, fact_key, content, category, source, valid_from FROM memories "

@@ -84,6 +84,9 @@ def main() -> None:
         sc = ShortcutStore(tmp_path / "shortcuts.sqlite")
         chainer._learn_parameterized("search lofi beats on youtube", sc)
         shortcut_stats = _measure(lambda: sc.match("search jazz music on youtube"), rounds=500)
+        router_stats = _measure(lambda: __import__("thezero.local_router", fromlist=["route_semantic"]).route_semantic("bring up my browser"), rounds=200)
+        mem.close()
+        sc.close()
         del mem, sc
 
     report = {
@@ -106,6 +109,7 @@ def main() -> None:
             "injection_scan": inject_stats,
             "fts5_memory_recall_50rows": mem_stats,
             "learned_shortcut_match": shortcut_stats,
+            "offline_semantic_router": router_stats,
         },
     }
 

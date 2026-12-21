@@ -539,6 +539,11 @@ def _make_handler(overlay: FloatingOverlay):
                 items = runner.shortcuts.list_all(limit=100) if (runner is not None and getattr(runner, "shortcuts", None) is not None) else []
                 self._json(200, {"ok": True, "shortcuts": items})
                 return
+            if path == "/api/routines":
+                runner = getattr(overlay, "runner", None)
+                items = runner.routine_store.list_all(limit=100) if (runner is not None and getattr(runner, "routine_store", None) is not None) else []
+                self._json(200, {"ok": True, "routines": items})
+                return
             if path == "/api/reminders":
                 from ..reminders import format_fire_time
 
@@ -655,6 +660,23 @@ def _make_handler(overlay: FloatingOverlay):
                     self._json(400, {"error": "id is required"})
                     return
                 self._json(200, {"ok": True, "deleted": runner.shortcuts.delete(sid)})
+                return
+            if path == "/api/routines":
+                runner = getattr(overlay, "runner", None)
+                name = str(body.get("name") or "").strip()
+                steps = body.get("steps")
+                if runner is None or not name or not isinstance(steps, list) or not steps:
+                    self._json(400, {"error": "name and non-empty steps list are required"})
+                    return
+                self._json(200, {"ok": True, "routine": runner.routine_store.save(name, [str(s) for s in steps])})
+                return
+            if path == "/api/routines/delete":
+                runner = getattr(overlay, "runner", None)
+                target = str(body.get("id") or body.get("name") or "").strip()
+                if runner is None or not target:
+                    self._json(400, {"error": "id or name is required"})
+                    return
+                self._json(200, {"ok": True, "deleted": runner.routine_store.delete(target)})
                 return
             if path == "/api/reminders":
                 from ..reminders import parse_reminder

@@ -471,7 +471,23 @@ Security is enforced through multiple independent layers:
 | **9. Hardware Kill Switch** | `Esc × 2` within 1 s halts execution & releases held keys; `UserInputMonitor` pauses on real mouse/keyboard input | Runaway autonomous agent loops |
 | **10. Wire Protocol Validation** | `additionalProperties: false` in `freefall-protocol.v1.json` verified across Python, Swift & Rust tests | Undocumented / unsafe message injection |
 
-### 5.8 CLI & Subcommands (`src/thezero/cli.py`)
+### 5.8 Tier 3 Zero-API-Key Local Brain & Training Pipeline
+
+To eliminate cloud dependency for everyday desktop automation, TheZero adds a four-phase local brain:
+
+1. **Zero-LLM Click & Type-by-Text (`src/thezero/local_brain.py`):** Resolves natural targets (*"click Settings"*, *"click second Cancel"*, *"type robotics in Search"*) using Windows UIA first (skipping password fields) with built-in WinRT OCR fallback (`run_ocr` + `match_ocr_target`). Checks `decide.local.risky()` *before* clicking destructive controls, refuses credential fields, highlights matches on the ink overlay, and glides smoothly via `glide_click`.
+2. **Offline Semantic Intent Router (`src/thezero/local_router.py`):** Pure-Python word + character 3-gram cosine similarity router mapping paraphrases (*"bring up my browser"* → `open chrome`, *"pop up a new tab"* → `open a new tab`, *"mute the sound"* → `mute`) in `<5 ms` with strict confidence/margin thresholds and question guards.
+3. **Local SQLite Routines (`src/thezero/routine_store.py`):** Persists named multi-step semantic workflows (`routines.sqlite`), controllable by voice (*"save routine … as …"*, *"run routine …"*, *"list/delete routines"*) and via Control Center REST endpoints (`GET/POST /api/routines`, `POST /api/routines/delete`).
+4. **Custom Local VLM Training & Ollama Profile (`scripts/export_dataset.py`, `scripts/Modelfile.thezero`, `docs/OWN_BRAIN_TRAINING.md`):** Exports verified `runs/*.jsonl` traces into secret-redacted ChatML or Alpaca JSONL (with starter DSL seed examples) for LoRA fine-tuning `Qwen2.5-VL-3B` / `Qwen3-VL-4B`, paired with an Ollama `Modelfile` (`ollama:thezero-brain`).
+
+### 5.9 Visible Cursor Movement, Undo Stack & Voice Hardening
+
+- **Tagged Smooth Cursor Glides (`act/windows_layout.py`, `act/executor.py`, `act/browser_tabs.py`):** Uses an isolated `SendInput` handle tagged with `OUR_TAG` (so keyboard `SendInput` signatures are never clobbered and `UserInputMonitor` ignores agent motion), distance-scaled duration + subtle quadratic Bezier arc, speed presets (`fast` / `natural` / `demo`), `KillSwitch` cancellation, new-window targeting (`glide_to_new_window`), pill-backed pre-click labels, and pulsing confirm-target ink boxes.
+- **Quick Undo Stack (`context_tracker.py`, `chainer.py`):** Reverses `move_window` (restoring previous physical rect), `close_tab` (`Ctrl+Shift+T`), and `clipboard_set` via *"undo that"* / *"revert that"*.
+- **Voice Noise Hardening (`audio/vad.py`, `audio/continuous.py`, `audio/hybrid_stt.py`, `audio/utterance.py`):** Rejects low-frequency desk thumps/wind puffs, suppresses bursts shorter than `260 ms`, extends natural pauses (`850 ms` base / `1800 ms` incomplete with filler & verb detection), and filters silence hallucinations/fillers into `VoiceIntent("ignore")`.
+- **Untrusted Screen-Text Guard (`memory_store.py`, `capture/scene.py`):** Flags prompt-injection patterns in window titles/dialogs via `scan_untrusted_text()` before passing scene summaries to the Brain.
+
+### 5.10 CLI & Subcommands (`src/thezero/cli.py`)
 
 | Command | Purpose |
 | :--- | :--- |
@@ -548,15 +564,16 @@ Across the entire repository, **185 Python test files (28,827 LOC)** plus protoc
 
 Captured live on this submission host via `scripts/bench_windows.py` (**Windows-11-10.0.26300-SP0, Python 3.12.6, AMD64, 2026-12-21**, raw output: [`benchmarks/windows-local-eval.json`](benchmarks/windows-local-eval.json)):
 
-| Operation | Rounds | p50 (ms) | p95 (ms) | Mean (ms) | Notes |
+| Operation | Rounds | Before p50 (ms) | After p50 (ms) | After p95 (ms) | Gain / Notes |
 | :--- | ---: | ---: | ---: | ---: | :--- |
-| **58-case Routing Eval** | 58 | **0.097** | 0.588 | — | **58/58 (100.0%) accuracy** |
-| **`tile_intent.parse`** | 200 | **0.053** | 0.072 | 0.054 | Multi-browser quarter tiling parser |
-| **`chainer.split`** | 200 | **0.260** | 0.342 | 0.272 | Multi-clause spoken command splitter |
-| **`parse_reminder`** | 200 | **0.006** | 0.006 | 0.006 | Relative/clock time parser |
-| **`scan_untrusted_text`** | 200 | **0.002** | 0.002 | 0.001 | Screen/title prompt-injection guard |
-| **FTS5 Memory Search (50 rows)** | 100 | **3.077** | 4.641 | 3.341 | Live SQLite BM25 lookup |
-| **Learned Shortcut Match** | 500 | **11.628** | 13.940 | 12.045 | Includes SQLite hit-count persistence |
+| **58-case Routing Eval** | 58 | 0.097 | **0.109** | 0.909 | **58/58 (100.0%) accuracy** |
+| **`tile_intent.parse`** | 200 | 0.053 | **0.043** | 0.074 | Multi-browser quarter tiling parser |
+| **`chainer.split`** | 200 | 0.260 | **0.233** | 0.299 | Multi-clause spoken command splitter |
+| **`parse_reminder`** | 200 | 0.006 | **0.006** | 0.007 | Relative/clock time parser |
+| **`scan_untrusted_text`** | 200 | 0.002 | **0.002** | 0.002 | Screen/title prompt-injection guard |
+| **FTS5 Memory Search (50 rows)** | 100 | 3.077 | **0.075** | 0.103 | **41× faster** (persistent SQLite WAL) |
+| **Learned Shortcut Match** | 500 | 11.628 | **0.046** | 0.112 | **253× faster** (cache + WAL durable hits) |
+| **Offline Semantic Router (IDF)** | 200 | — | **0.560** | 1.004 | Pure-Python paraphrase router |
 
 ### 6.4 Offline End-to-End Latency & Frame-Gating Benchmarks
 

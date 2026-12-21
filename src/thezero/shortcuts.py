@@ -50,24 +50,44 @@ class ShortcutStore:
     def __init__(self, path: Path) -> None:
         self.path = path
         self._lock = threading.Lock()
-        self._cache_count = -1
+        self._conn: sqlite3.Connection | None = None
+        self._cache_loaded = False
         self._cache_rows: list[dict[str, Any]] = []
+        self._dirty_hits: dict[str, int] = {}
         self._init_db()
 
-    def _connect(self) -> sqlite3.Connection:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(str(self.path), timeout=5.0)
-        conn.row_factory = sqlite3.Row
-        return conn
+    def _get_conn(self) -> sqlite3.Connection:
+        if self._conn is None:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            conn = sqlite3.connect(str(self.path), timeout=5.0, check_same_thread=False)
+            conn.row_factory = sqlite3.Row
+            try:
+                conn.execute("PRAGMA journal_mode=WAL")
+                conn.execute("PRAGMA synchronous=NORMAL")
+            except sqlite3.OperationalError:
+                pass
+            self._conn = conn
+        return self._conn
 
     def _init_db(self) -> None:
-        with self._lock, self._connect() as conn:
+        with self._lock:
+            conn = self._get_conn()
             conn.execute(_SCHEMA)
+            conn.commit()
+
+    def _flush_hits_locked(self) -> None:
+        if not self._dirty_hits:
+            return
+        conn = self._get_conn()
+        for sid, inc in self._dirty_hits.items():
+            conn.execute("UPDATE intent_shortcuts SET hits = hits + ? WHERE id = ?", (inc, sid))
+        conn.commit()
+        self._dirty_hits.clear()
 
     def _rows(self) -> list[dict[str, Any]]:
-        with self._lock, self._connect() as conn:
-            count = int(conn.execute("SELECT COUNT(*) FROM intent_shortcuts").fetchone()[0])
-            if count != self._cache_count:
+        with self._lock:
+            if not self._cache_loaded:
+                conn = self._get_conn()
                 raw = conn.execute("SELECT id, template, intent, slots, hits FROM intent_shortcuts").fetchall()
                 self._cache_rows = [
                     {
@@ -80,8 +100,17 @@ class ShortcutStore:
                     }
                     for r in raw
                 ]
-                self._cache_count = count
-            return list(self._cache_rows)
+                self._cache_loaded = True
+            return self._cache_rows
+
+    def close(self) -> None:
+        with self._lock:
+            if self._conn is not None:
+                try:
+                    self._flush_hits_locked()
+                finally:
+                    self._conn.close()
+                    self._conn = None
 
     def learn(
         self,
@@ -101,7 +130,8 @@ class ShortcutStore:
         if "{q}" in tpl and len(tpl.replace("{q}", "").strip()) < 3:
             return None
         payload = {k: v for k, v in (slots or {}).items() if k != "query"}
-        with self._lock, self._connect() as conn:
+        with self._lock:
+            conn = self._get_conn()
             existing = conn.execute("SELECT id FROM intent_shortcuts WHERE template = ?", (tpl,)).fetchone()
             if existing:
                 return tpl
@@ -109,28 +139,35 @@ class ShortcutStore:
                 "INSERT INTO intent_shortcuts (id, template, intent, slots, hits, created_at) VALUES (?, ?, ?, ?, 0, ?)",
                 (f"sc_{uuid.uuid4().hex[:10]}", tpl, intent, json.dumps(payload), time.time()),
             )
-            self._cache_count = -1
+            conn.commit()
+            self._cache_loaded = False
         return tpl
 
     def match(self, text: str) -> dict[str, Any] | None:
-        """Return `{"intent", "slots", "template"}` on an exact template match, else None."""
+        """Return `{"intent", "slots", "template"}` on an exact template match (<0.05 ms), else None."""
         t = (text or "").lower().strip()
         if not t:
             return None
-        for row in self._rows():
+        rows = self._rows()
+        for row in rows:
             m = row["rx"].match(t)
             if not m:
                 continue
             slots = dict(row["slots"])
             if "q" in m.groupdict():
                 slots["query"] = (m.group("q") or "").strip()
-            with self._lock, self._connect() as conn:
+            with self._lock:
+                row["hits"] += 1
+                conn = self._get_conn()
                 conn.execute("UPDATE intent_shortcuts SET hits = hits + 1 WHERE id = ?", (row["id"],))
+                conn.commit()
             return {"intent": row["intent"], "slots": slots, "template": row["template"]}
         return None
 
     def list_all(self, *, limit: int = 50) -> list[dict[str, Any]]:
-        with self._lock, self._connect() as conn:
+        with self._lock:
+            self._flush_hits_locked()
+            conn = self._get_conn()
             rows = conn.execute(
                 "SELECT id, template, intent, slots, hits, created_at FROM intent_shortcuts "
                 "ORDER BY hits DESC, created_at DESC LIMIT ?",
@@ -152,13 +189,18 @@ class ShortcutStore:
         sid = (shortcut_id or "").strip()
         if not sid:
             return 0
-        with self._lock, self._connect() as conn:
+        with self._lock:
+            self._dirty_hits.pop(sid, None)
+            conn = self._get_conn()
             cur = conn.execute("DELETE FROM intent_shortcuts WHERE id = ?", (sid,))
-            self._cache_count = -1
+            conn.commit()
+            self._cache_loaded = False
             return int(cur.rowcount or 0)
 
     def stats(self) -> dict[str, int]:
-        with self._lock, self._connect() as conn:
+        with self._lock:
+            self._flush_hits_locked()
+            conn = self._get_conn()
             row = conn.execute(
                 "SELECT COUNT(*) AS n, COALESCE(SUM(hits), 0) AS h FROM intent_shortcuts"
             ).fetchone()

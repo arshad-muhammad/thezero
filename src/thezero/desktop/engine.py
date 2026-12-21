@@ -456,6 +456,9 @@ class DesktopRunner:
 
         self.shortcuts = ShortcutStore(_secrets._state_dir() / "shortcuts.sqlite")
         self.memory_store = MemoryStore(_secrets._state_dir() / "memories.sqlite")
+        from ..routine_store import RoutineStore
+
+        self.routine_store = RoutineStore(_secrets._state_dir() / "routines.sqlite")
         from ..context_tracker import ActionHistory
 
         self.history = ActionHistory()
@@ -1500,6 +1503,8 @@ class DesktopRunner:
                     from .. import chainer
 
                     t_fast0 = time.perf_counter()
+                    ink = getattr(self, "_ink", None)
+                    highlight_cb = (lambda v, a: ink.draw(v, a, ttl_s=1.5)) if (ink is not None) else None
                     try:
                         fast_reply = await chainer.try_handle_fast(
                             raw_request,
@@ -1510,6 +1515,9 @@ class DesktopRunner:
                             reminder_store=self.reminders,
                             history=self.history,
                             shortcut_store=self.shortcuts,
+                            routine_store=self.routine_store,
+                            on_highlight=highlight_cb,
+                            on_confirm=self.on_confirm,
                             allow_screen_click=False,
                         )
                     except Exception:
@@ -1567,6 +1575,8 @@ class DesktopRunner:
 
             fast_provider = get_provider(cfg.provider, cfg)
             t_fast0 = time.perf_counter()
+            ink = getattr(self, "_ink", None)
+            highlight_cb = (lambda v, a: ink.draw(v, a, ttl_s=1.5)) if (ink is not None) else None
             try:
                 fast_reply = await chainer.try_handle_fast(
                     raw_request,
@@ -1577,6 +1587,9 @@ class DesktopRunner:
                     reminder_store=self.reminders,
                     history=self.history,
                     shortcut_store=self.shortcuts,
+                    routine_store=self.routine_store,
+                    on_highlight=highlight_cb,
+                    on_confirm=self.on_confirm,
                     allow_screen_click=True,
                 )
             except Exception:

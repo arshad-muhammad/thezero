@@ -465,6 +465,24 @@ def _extract_calc_expr(text: str) -> str | None:
     return expr
 
 
+def _spawn_window_glide(hwnd: int = 0, *, before_hwnd: int | None = None) -> None:
+    """Kick off a cosmetic cursor glide without blocking fast-path voice replies."""
+    if sys.platform != "win32" or not windows_layout.visible_cursor_enabled():
+        return
+    import threading
+
+    def _run() -> None:
+        try:
+            if before_hwnd is not None:
+                windows_layout.glide_to_new_window(before_hwnd, 0.8)
+            else:
+                windows_layout.glide_to_window(int(hwnd or 0))
+        except Exception:
+            pass
+
+    threading.Thread(target=_run, name="thezero-glide", daemon=True).start()
+
+
 async def _open_web(
     urls: list[str],
     *,
@@ -485,15 +503,14 @@ async def _open_web(
         if hwnd:
             ok = await asyncio.to_thread(windows_layout.navigate, hwnd, urls[0])
             if ok:
-                if sys.platform == "win32" and windows_layout.visible_cursor_enabled():
-                    await asyncio.to_thread(windows_layout.glide_to_window, hwnd, 0.20, 12)
+                _spawn_window_glide(hwnd)
                 return True, "", [hwnd]
     out = await asyncio.to_thread(windows_layout.open_tiled, len(urls), urls, "", 12.0, reuse)
     if out.get("status") == "failed":
         return False, str(out.get("error") or "Could not open websites."), []
     hwnds = list(out.get("hwnds") or [])
-    if hwnds and sys.platform == "win32" and windows_layout.visible_cursor_enabled():
-        await asyncio.to_thread(windows_layout.glide_to_window, int(hwnds[-1]), 0.22, 12)
+    if hwnds:
+        _spawn_window_glide(int(hwnds[-1]))
     return True, "", hwnds
 
 
@@ -1086,6 +1103,68 @@ def _learn_parameterized(text: str, shortcut_store: Any | None) -> None:
         shortcut_store.learn(clean, intent="fast_cmd", slots={"cmd": f"play {{q}} on {site}"}, query=what, confidence=0.92)
 
 
+async def _handle_routines(
+    text: str,
+    routine_store: Any | None,
+    *,
+    live: bool = True,
+    recent_names: RecentNames | None = None,
+    memory_store: Any | None = None,
+    reminder_store: Any | None = None,
+    history: Any | None = None,
+    shortcut_store: Any | None = None,
+    on_highlight: Callable[[str, dict[str, Any]], None] | None = None,
+    on_confirm: Callable[[str], bool] | None = None,
+) -> str | None:
+    if routine_store is None:
+        return None
+    from . import routine_store as rt_mod
+
+    clean = strip_wake(text).strip()
+    saved = rt_mod.parse_save_routine(clean)
+    if saved is not None:
+        name, steps = saved
+        out = routine_store.save(name, steps)
+        if out.get("status") == "saved":
+            return f"Saved routine '{out['name']}' with {len(out['steps'])} step(s)."
+        return "Could not save that routine."
+    if rt_mod.is_list_routines(clean):
+        items = routine_store.list_all(limit=12)
+        if not items:
+            return "No saved routines yet."
+        return "Saved routines: " + ", ".join(f"{r['name']} ({len(r['steps'])} steps)" for r in items) + "."
+    del_name = rt_mod.parse_delete_routine(clean)
+    if del_name:
+        n = routine_store.delete(del_name)
+        return f"Deleted routine '{del_name}'." if n else f"No routine named '{del_name}'."
+    run_name = rt_mod.parse_run_routine(clean)
+    if run_name:
+        rt = routine_store.get(run_name)
+        if rt is None:
+            return f"No routine named '{run_name}'."
+        routine_store.record_run(run_name)
+        results: list[str] = []
+        for step in rt["steps"]:
+            res = await try_handle_fast(
+                str(step),
+                live=live,
+                provider=None,
+                recent_names=recent_names,
+                memory_store=memory_store,
+                reminder_store=reminder_store,
+                history=history,
+                shortcut_store=shortcut_store,
+                routine_store=None,
+                on_highlight=on_highlight,
+                on_confirm=on_confirm,
+                allow_screen_click=False,
+            )
+            results.append((res or f"skipped {step}").rstrip("."))
+            await asyncio.sleep(0.25)
+        return f"Ran routine '{rt['name']}': " + "; ".join(results)[:300] + "."
+    return None
+
+
 async def try_handle_fast(
     text: str,
     *,
@@ -1096,7 +1175,11 @@ async def try_handle_fast(
     reminder_store: Any | None = None,
     history: Any | None = None,
     shortcut_store: Any | None = None,
+    routine_store: Any | None = None,
+    on_highlight: Callable[[str, dict[str, Any]], None] | None = None,
+    on_confirm: Callable[[str], bool] | None = None,
     allow_screen_click: bool = True,
+    _allow_semantic: bool = True,
 ) -> str | None:
     """Try fast deterministic/lightweight execution before the full Vision Brain loop.
 
@@ -1113,6 +1196,22 @@ async def try_handle_fast(
     rem_reply = _handle_reminders(raw, reminder_store)
     if rem_reply is not None:
         return rem_reply
+
+    # 0.25 Saved multi-step offline routines
+    rt_reply = await _handle_routines(
+        raw,
+        routine_store,
+        live=live,
+        recent_names=recent_names,
+        memory_store=memory_store,
+        reminder_store=reminder_store,
+        history=history,
+        shortcut_store=shortcut_store,
+        on_highlight=on_highlight,
+        on_confirm=on_confirm,
+    )
+    if rt_reply is not None:
+        return rt_reply
 
     if sys.platform != "win32" or not live:
         return None
@@ -1180,11 +1279,69 @@ async def try_handle_fast(
             out = await asyncio.to_thread(app_launch.open_app, target)
             if out.get("status") == "opened":
                 hwnd = int(out.get("hwnd") or 0)
-                if sys.platform == "win32" and windows_layout.visible_cursor_enabled():
-                    await asyncio.to_thread(windows_layout.glide_to_window, hwnd, 0.24, 14)
+                _spawn_window_glide(hwnd)
                 if history is not None:
                     history.record("app", target=str(out.get("app") or target), hwnd=hwnd, command=raw)
                 return f"Opening {out.get('app', target)}."
+
+    # 4.5 Tier 3 Phase 2: Offline semantic paraphrase router (<5 ms, zero API key)
+    if _allow_semantic:
+        from . import local_router
+
+        sem = local_router.route_semantic(strip_wake(raw))
+        if sem is not None:
+            canon_cmd, _score = sem
+            if canon_cmd.lower() != strip_wake(raw).strip().lower():
+                mapped = await try_handle_fast(
+                    canon_cmd,
+                    live=live,
+                    provider=None,
+                    recent_names=recent_names,
+                    memory_store=memory_store,
+                    reminder_store=reminder_store,
+                    history=history,
+                    shortcut_store=shortcut_store,
+                    routine_store=None,
+                    on_highlight=on_highlight,
+                    on_confirm=on_confirm,
+                    allow_screen_click=False,
+                    _allow_semantic=False,
+                )
+                if mapped is not None:
+                    return mapped
+
+    # 4.7 Tier 3 Phase 1: Zero-LLM click / type-by-text (UIA -> WinRT OCR -> smooth cursor glide)
+    from . import local_brain
+
+    clean_local = strip_wake(raw).strip()
+    type_req = local_brain.parse_type_request(clean_local)
+    if type_req is not None:
+        val, fld = type_req
+        out = await asyncio.to_thread(
+            local_brain.local_type_into,
+            val,
+            fld,
+            live=live,
+            on_highlight=on_highlight,
+        )
+        if out.get("ok"):
+            return f"Typed into {out.get('label', fld)}."
+        if out.get("blocked"):
+            return str(out.get("error") or "Refused to type into that field.")
+
+    click_target = local_brain.parse_click_request(clean_local)
+    if click_target is not None:
+        out = await asyncio.to_thread(
+            local_brain.local_click,
+            click_target,
+            live=live,
+            on_highlight=on_highlight,
+            on_confirm=on_confirm,
+        )
+        if out.get("ok"):
+            return f"Clicked {out.get('label', click_target)} ({out.get('via', 'local').upper()})."
+        if out.get("blocked"):
+            return f"Cancelled clicking {out.get('label', click_target)} (needs confirmation)."
 
     # 5. Two-stage vision screen click ("click the first video", "open the second one")
     if allow_screen_click and provider is not None:

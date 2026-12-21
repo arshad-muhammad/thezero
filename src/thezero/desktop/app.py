@@ -504,6 +504,30 @@ def _make_handler(overlay: FloatingOverlay):
                 self.end_headers()
                 self.wfile.write(raw)
                 return
+            if path == "/mascot" or path.startswith("/mascot/"):
+                mascot_dir = (Path(__file__).resolve().parents[3] / "zero-mascot").resolve()
+                rel = "index.html" if path in ("/mascot", "/mascot/") else path.removeprefix("/mascot/").lstrip("/")
+                target = (mascot_dir / rel).resolve()
+                if (mascot_dir not in target.parents and target != mascot_dir) or not target.is_file():
+                    self.send_error(HTTPStatus.NOT_FOUND, "Mascot asset not found")
+                    return
+                ext = target.suffix.lower()
+                mime = {
+                    ".html": "text/html; charset=utf-8",
+                    ".js": "application/javascript; charset=utf-8",
+                    ".mjs": "application/javascript; charset=utf-8",
+                    ".json": "application/json; charset=utf-8",
+                    ".css": "text/css; charset=utf-8",
+                    ".png": "image/png",
+                    ".svg": "image/svg+xml",
+                }.get(ext, "application/octet-stream")
+                raw = target.read_bytes()
+                self.send_response(200)
+                self.send_header("Content-Type", mime)
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
             if path.startswith("/assets/"):
                 name = path.removeprefix("/assets/")
                 if name in {"logo-bg.png", "logo-text.png", "logo-transparent.png"}:

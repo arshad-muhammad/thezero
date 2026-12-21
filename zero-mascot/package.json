@@ -1,0 +1,10 @@
+{
+  "name": "zero-mascot",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Standalone procedural Three.js 3D mascot renderer for TheZero",
+  "dependencies": {
+    "three": "^0.174.0"
+  }
+}

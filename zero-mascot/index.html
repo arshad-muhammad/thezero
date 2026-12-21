@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>ZERO — 3D Desktop Mascot</title>
+  <style>
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: transparent;
+      user-select: none;
+    }
+    #zero-canvas {
+      display: block;
+      width: 100vw;
+      height: 100vh;
+      background: transparent;
+    }
+    #demo-bar {
+      display: none;
+      position: fixed;
+      bottom: 14px;
+      left: 50%;
+      transform: translateX(-50%);
+      gap: 6px;
+      padding: 6px 10px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.88);
+      border: 1px solid #E2DDD5;
+      box-shadow: 0 4px 16px rgba(20, 18, 16, 0.08);
+      font-family: "Segoe UI", system-ui, sans-serif;
+      font-size: 12px;
+      backdrop-filter: blur(8px);
+    }
+    #demo-bar.visible { display: flex; flex-wrap: wrap; justify-content: center; }
+    #demo-bar button {
+      border: 0;
+      background: transparent;
+      padding: 5px 10px;
+      border-radius: 999px;
+      cursor: pointer;
+      color: #3B3732;
+      font-weight: 500;
+    }
+    #demo-bar button:hover, #demo-bar button.active {
+      background: #252328;
+      color: #F7F3EC;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="zero-canvas"></canvas>
+  <div id="demo-bar"></div>
+  <script type="module">
+    import { ZeroMascot } from './zero.js';
+    const params = new URLSearchParams(location.search);
+    const canvas = document.getElementById('zero-canvas');
+    const isDemo = params.get('demo') === '1';
+    const initialState = params.get('state') || 'idle';
+    const mascot = new ZeroMascot(canvas, { connectWs: !isDemo });
+    mascot.setState(initialState);
+    window.ZERO = mascot;
+
+    if (params.get('bg') === 'light') {
+      document.body.style.background = 'linear-gradient(180deg, #EFEBE3 0%, #E3DDD2 100%)';
+    }
+
+    if (isDemo) {
+      const bar = document.getElementById('demo-bar');
+      bar.classList.add('visible');
+      const states = ['idle', 'listening', 'thinking', 'speaking', 'completed', 'error', 'paused'];
+      for (const s of states) {
+        const b = document.createElement('button');
+        b.textContent = s;
+        b.className = s === initialState ? 'active' : '';
+        b.onclick = () => {
+          mascot.setState(s, { level: s === 'listening' ? 0.65 : 0, speakerLevel: s === 'speaking' ? 0.72 : 0 });
+          bar.querySelectorAll('button').forEach((x) => x.classList.toggle('active', x === b));
+        };
+        bar.appendChild(b);
+      }
+    }
+  </script>
+</body>
+</html>

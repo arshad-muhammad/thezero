@@ -1477,6 +1477,20 @@ async def try_handle_fast(
         if res is not None:
             return res
 
+    # 2.5 Deterministic AST command planner for complex multi-part workflows:
+    # mixed 4-window corner layouts, multi-tab opens, minimize-then-open, calc+typing, navigate.
+    from . import ast_planner
+
+    plan = ast_planner.parse_ast(raw)
+    if ast_planner.should_use_ast(plan):
+        assert plan is not None
+        return await ast_planner.execute_ast(
+            plan,
+            live=live,
+            history=history,
+            on_glide=_spawn_window_glide,
+        )
+
     # 3. Chained spoken commands (no LLM!)
     chained = await _handle_chain(raw, history)
     if chained is not None:

@@ -1408,14 +1408,18 @@ async def try_handle_fast(
     if not raw:
         return None
 
-    # -1. Dictation shield: "type the words open Chrome" MUST type literally, NEVER execute!
+    # -1. Dictation shield: "type the words open Chrome in Notepad" MUST type literally, NEVER execute!
     from . import desktop_ops, nl_normalize
 
-    literal = nl_normalize.extract_literal_dictation(raw)
-    if literal is not None:
+    dict_hit = nl_normalize.extract_dictation_target(raw)
+    if dict_hit is not None:
+        literal, target_app = dict_hit
         if not live:
-            return f"Would type: {literal}"
+            return f"Would type '{literal}'" + (f" in {target_app}." if target_app else ".")
         if sys.platform == "win32":
+            if target_app:
+                ok, msg = await asyncio.to_thread(app_launch.type_into_app, target_app, literal, full_utterance=raw)
+                return f"Typed '{literal}' in {target_app}." if ok else (msg or f"Could not type into {target_app}.")
             await asyncio.to_thread(windows_layout.paste_text, literal, True)
         return f"Typed: {literal}"
 

@@ -619,8 +619,63 @@ async def try_handle_ops(
             await asyncio.to_thread(windows_layout.paste_text, today, restore=True)
         return f"Typed date {today}."
 
+    # --- Browser Search Results ("open the first link", "go back and open the third one") ---
+    from .act import browser_results, browser_tabs, chrome, explorer, hardware
+
+    res_req = browser_results.parse_result_request(raw)
+    if res_req is not None:
+        if res_req["action"] == "read":
+            items = await asyncio.to_thread(browser_results.extract_search_results)
+            return browser_results.describe_results(items)
+        out = await asyncio.to_thread(
+            browser_results.open_result,
+            int(res_req["ordinal"]),
+            new_tab=bool(res_req["new_tab"]),
+            go_back=bool(res_req["go_back"]),
+            live=live,
+        )
+        return str(out.get("message") or out.get("error") or "Could not open that result.")
+
+    # --- Chrome Profile Selection (reuses existing verified `act/chrome.py`) ---
+    m_prof = re.match(
+        r"^(?:select|switch\s+to|open|pick)\s+(?:the\s+|my\s+)?(?:(first|1st|second|2nd|third|3rd|fourth|4th|fifth|5th|last)\s+)?(?:chrome\s+)?profile(?:\s+(?:named|called)\s+(.+))?$",
+        low,
+    )
+    if m_prof and ("chrome" in low or "profile" in low):
+        query = (m_prof.group(2) or m_prof.group(1) or "").strip()
+        if query:
+            if not live:
+                return f"Would select Chrome profile {query!r}."
+            res = await asyncio.to_thread(chrome.open_chrome_smart, query)
+            return str(res.reason or f"Selected Chrome profile {res.selected_profile or query}.")
+
+    # --- Explorer Sidebar / Existing-Window Folder Navigation (reuses `act/explorer.py`) ---
+    m_exp = re.match(r"^(?:navigate\s+to|go\s+to)\s+(downloads|documents|desktop|pictures|photos|music|videos)(?:\s+(?:using|in|via)\s+(?:the\s+)?explorer(?:\s+sidebar)?)?$", low)
+    if m_exp:
+        folder_name = m_exp.group(1)
+        if not live:
+            return f"Would navigate Explorer to {folder_name.title()}."
+        nav = await asyncio.to_thread(explorer.navigate_explorer, folder_name)
+        return str(nav.reason or f"Opened {folder_name.title()}.") if nav.ok else str(nav.reason or f"Could not navigate to {folder_name}.")
+
+    # --- Rename File (safe inside Path.home(), confirms before overwriting!) ---
+    m_ren = re.match(r"^rename\s+([^\s]+)\s+to\s+([^\s]+)(?:\s+in\s+(.+))?$", raw, re.I)
+    if m_ren:
+        folder = _resolve_folder(m_ren.group(3) or "Downloads")
+        src = _safe_home_path(folder / m_ren.group(1).strip("\"'"))
+        dst = _safe_home_path(folder / m_ren.group(2).strip("\"'"))
+        if not src.exists():
+            return f"File not found: {src.name} in {folder.name}."
+        if not live:
+            return f"Would rename {src.name} to {dst.name} in {folder.name}."
+        if dst.exists() and (on_confirm is None or not on_confirm(f"Overwrite existing {dst.name} in {folder.name}?")):
+            return f"Cancelled renaming {src.name} (destination {dst.name} already exists)."
+        src.rename(dst)
+        if dst.exists():
+            return f"Renamed {src.name} to {dst.name} in {folder.name}."
+        return f"Could not verify rename to {dst.name}."
+
     # --- Hardware Controls: Brightness, Bluetooth, Wi-Fi (verified WinRT / WMI) ---
-    from .act import browser_tabs, hardware
 
     if re.fullmatch(r"(?:get|show|what(?:'s|\s+is)(?:\s+(?:the|my))?)\s+(?:screen\s+)?brightness(?:\s+level)?", low):
         res = await asyncio.to_thread(hardware.get_brightness)

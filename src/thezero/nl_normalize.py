@@ -191,14 +191,29 @@ _COLLOQUIAL_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
 _DANGEROUS_WORDS = frozenset({"delete", "remove", "erase", "format", "shutdown", "restart", "kill", "terminate", "empty"})
 
 
-def extract_literal_dictation(text: str) -> str | None:
-    """Return literal text when the user explicitly dictates words to type (never execute!)."""
+_DICTATION_IN_APP_RE = re.compile(
+    r"^(?:please\s+)?(?:type|write|dictate|insert)\s+(?:the\s+(?:words?|phrase|text|sentence)\s+|literally\s+)[\"']?(.+?)[\"']?\s+(?:in|into|inside)\s+(?:the\s+)?([a-z][\w\s.+-]{1,28}?)(?:\s+app)?[.!?]*$",
+    re.I,
+)
+
+
+def extract_dictation_target(text: str) -> tuple[str, str] | None:
+    """Return `(literal_text, app_or_empty)` so `'type the words open Chrome in Notepad'` types literally."""
     raw = _WAKE_RE.sub("", (text or "").strip()).strip()
+    m_app = _DICTATION_IN_APP_RE.match(raw)
+    if m_app:
+        return m_app.group(1).strip(), resolve_app_alias(m_app.group(2).strip())
     m = _DICTATION_RE.match(raw)
     if not m:
         return None
     val = m.group(1).strip()
-    return val if val else None
+    return (val, "") if val else None
+
+
+def extract_literal_dictation(text: str) -> str | None:
+    """Return literal text when the user explicitly dictates words to type (never execute!)."""
+    hit = extract_dictation_target(text)
+    return hit[0] if hit is not None else None
 
 
 def resolve_app_alias(name: str) -> str:

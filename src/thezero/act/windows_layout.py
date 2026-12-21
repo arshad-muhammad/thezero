@@ -186,20 +186,26 @@ VK_MAP = {
     "right": 0x27,
     "down": 0x28,
     "f5": 0x74,
+    "f11": 0x7A,
     "a": 0x41,
     "c": 0x43,
     "d": 0x44,
     "f": 0x46,
+    "g": 0x47,
+    "h": 0x48,
+    "j": 0x4A,
     "k": 0x4B,
     "l": 0x4C,
     "m": 0x4D,
     "n": 0x4E,
+    "p": 0x50,
     "r": 0x52,
     "s": 0x53,
     "t": 0x54,
     "v": 0x56,
     "w": 0x57,
     "x": 0x58,
+    "y": 0x59,
     "z": 0x5A,
     "plus": 0xBB,
     "minus": 0xBD,
@@ -664,6 +670,126 @@ def restore_all_windows() -> int:
             _user32.ShowWindow(int(h), SW_RESTORE)
             count += 1
     return count
+
+
+def toggle_always_on_top(hwnd: int) -> bool:
+    """Toggle `WS_EX_TOPMOST` on `hwnd`."""
+    if _user32 is None or not hwnd or not _is_valid_window(hwnd):
+        return False
+    ex = int(_user32.GetWindowLongW(int(hwnd), GWL_EXSTYLE))
+    is_top = bool(ex & 0x00000008)  # WS_EX_TOPMOST
+    insert_after = ctypes.c_void_p(-2 if is_top else -1)  # HWND_NOTOPMOST / HWND_TOPMOST
+    return bool(_user32.SetWindowPos(int(hwnd), insert_after, 0, 0, 0, 0, 0x0001 | 0x0002))  # SWP_NOSIZE|SWP_NOMOVE
+
+
+def center_window(hwnd: int) -> bool:
+    """Center `hwnd` inside the primary monitor's work area."""
+    if _user32 is None or not hwnd or not _is_valid_window(hwnd):
+        return False
+    rect = get_window_rect(hwnd)
+    if rect is None:
+        return False
+    w, h = rect[2] - rect[0], rect[3] - rect[1]
+    wa = (ctypes.c_long * 4)()
+    if not _user32.SystemParametersInfoW(SPI_GETWORKAREA, 0, ctypes.byref(wa), 0):
+        return False
+    wl, wt, wr, wb = int(wa[0]), int(wa[1]), int(wa[2]), int(wa[3])
+    nx = wl + max(0, (wr - wl - w) // 2)
+    ny = wt + max(0, (wb - wt - h) // 2)
+    with PhysicalPixels():
+        return bool(_user32.MoveWindow(int(hwnd), nx, ny, w, h, True))
+
+
+def resize_window(hwnd: int, scale_w: float, scale_h: float) -> bool:
+    """Resize `hwnd` proportionally while keeping it centered on its current center."""
+    if _user32 is None or not hwnd or not _is_valid_window(hwnd):
+        return False
+    rect = get_window_rect(hwnd)
+    if rect is None:
+        return False
+    l, t, r, b = rect
+    w, h = max(240, int((r - l) * scale_w)), max(180, int((b - t) * scale_h))
+    cx, cy = (l + r) // 2, (t + b) // 2
+    with PhysicalPixels():
+        return bool(_user32.MoveWindow(int(hwnd), cx - w // 2, cy - h // 2, w, h, True))
+
+
+def minimize_except_current() -> int:
+    if _user32 is None:
+        return 0
+    cur_h, _cur_t = target_window()
+    n = 0
+    for h, t in visible_windows():
+        if h == cur_h or t.strip().lower() in SKIP_TITLES or is_tool_window(h) or "thezero" in t.lower():
+            continue
+        _user32.ShowWindow(int(h), SW_MINIMIZE)
+        n += 1
+    return n
+
+
+def maximize_all_windows() -> int:
+    if _user32 is None:
+        return 0
+    n = 0
+    for h, t in all_user_windows():
+        if "thezero" in t.lower():
+            continue
+        _user32.ShowWindow(int(h), SW_MAXIMIZE)
+        n += 1
+    return n
+
+
+def cascade_windows() -> int:
+    if _user32 is None:
+        return 0
+    wins = [(h, t) for h, t in visible_windows() if t.strip().lower() not in SKIP_TITLES and not is_tool_window(h) and "thezero" not in t.lower()]
+    if not wins:
+        return 0
+    wa = (ctypes.c_long * 4)()
+    _user32.SystemParametersInfoW(SPI_GETWORKAREA, 0, ctypes.byref(wa), 0)
+    wl, wt, wr, wb = int(wa[0]), int(wa[1]), int(wa[2]), int(wa[3])
+    w, h = max(640, int((wr - wl) * 0.65)), max(420, int((wb - wt) * 0.68))
+    with PhysicalPixels():
+        for i, (hwnd, _t) in enumerate(wins[:10]):
+            _user32.ShowWindow(int(hwnd), SW_RESTORE)
+            _user32.MoveWindow(int(hwnd), wl + i * 32, wt + i * 32, w, h, True)
+    return min(len(wins), 10)
+
+
+def tile_orientation(orient: str = "horizontal") -> int:
+    if _user32 is None:
+        return 0
+    wins = [(h, t) for h, t in visible_windows() if t.strip().lower() not in SKIP_TITLES and not is_tool_window(h) and "thezero" not in t.lower()][:6]
+    if not wins:
+        return 0
+    wa = (ctypes.c_long * 4)()
+    _user32.SystemParametersInfoW(SPI_GETWORKAREA, 0, ctypes.byref(wa), 0)
+    wl, wt, wr, wb = int(wa[0]), int(wa[1]), int(wa[2]), int(wa[3])
+    n = len(wins)
+    with PhysicalPixels():
+        for i, (hwnd, _t) in enumerate(wins):
+            _user32.ShowWindow(int(hwnd), SW_RESTORE)
+            if orient == "vertical":
+                cw = (wr - wl) // n
+                _user32.MoveWindow(int(hwnd), wl + i * cw, wt, cw, wb - wt, True)
+            else:
+                ch = (wb - wt) // n
+                _user32.MoveWindow(int(hwnd), wl, wt + i * ch, wr - wl, ch, True)
+    return n
+
+
+def close_all_of_app(name: str) -> int:
+    if _user32 is None:
+        return 0
+    key = TITLE_HINTS.get((name or "").strip().lower(), (name or "").strip().lower())
+    if not key:
+        return 0
+    n = 0
+    for h, t in all_user_windows():
+        if key in t.lower() or key in (exe_of(h) or "").lower():
+            if _user32.PostMessageW(int(h), WM_CLOSE, 0, 0):
+                n += 1
+    return n
 
 
 def lock_screen() -> bool:

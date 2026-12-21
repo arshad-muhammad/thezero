@@ -1408,6 +1408,22 @@ async def try_handle_fast(
     if not raw:
         return None
 
+    # -1. Dictation shield: "type the words open Chrome" MUST type literally, NEVER execute!
+    from . import desktop_ops, nl_normalize
+
+    literal = nl_normalize.extract_literal_dictation(raw)
+    if literal is not None:
+        if not live:
+            return f"Would type: {literal}"
+        if sys.platform == "win32":
+            await asyncio.to_thread(windows_layout.paste_text, literal, True)
+        return f"Typed: {literal}"
+
+    # Normalize fillers, politeness, British/American spellings, ASR slips & colloquial aliases
+    norm_cmd = nl_normalize.normalize_command(raw) or raw
+    if norm_cmd != raw and not re.search(r"[,;]", raw):
+        raw = norm_cmd
+
     # 0. Persistent user memory & reminders work cross-platform and without an API key
     mem_reply = _handle_memory(raw, memory_store)
     if mem_reply is not None:
@@ -1415,6 +1431,17 @@ async def try_handle_fast(
     rem_reply = _handle_reminders(raw, reminder_store)
     if rem_reply is not None:
         return rem_reply
+
+    # 0.1 Extended desktop operator (categories A–J: window layout, safe file ops,
+    # browser controls, dictation/edit keys, settings deep-links, battery/storage/memory, timers)
+    ops_reply = await desktop_ops.try_handle_ops(
+        raw,
+        live=live,
+        reminder_store=reminder_store,
+        on_confirm=on_confirm,
+    )
+    if ops_reply is not None:
+        return ops_reply
 
     # 0.25 Saved multi-step offline routines
     rt_reply = await _handle_routines(

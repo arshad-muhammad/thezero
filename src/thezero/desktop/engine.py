@@ -201,7 +201,14 @@ class _DesktopLiveBridge:
         self._killswitch = KillSwitch()
         self._decider = get_decider(cfg.decider, cfg)
         backend = (WindowsBackend() if sys.platform == "win32" else DryRunBackend()) if live else DryRunBackend()
+        from ..act import windows_layout
+
+        cur_settings = load_settings()
+        show_cursor = bool(cur_settings.get("visible_cursor", True))
+        windows_layout.set_visible_cursor(show_cursor)
+        windows_layout.set_cursor_speed(str(cur_settings.get("cursor_speed", "natural")))
         self._executor = Executor(backend, self.clock, self._killswitch, live=live)
+        self._executor.glide_cursor = live and show_cursor
 
         async def _confirm(cmd: Command, verdict: Verdict) -> bool:
             prompt = f"{describe_command(cmd)} ({verdict.reason})"
@@ -449,6 +456,9 @@ class DesktopRunner:
 
         self.shortcuts = ShortcutStore(_secrets._state_dir() / "shortcuts.sqlite")
         self.memory_store = MemoryStore(_secrets._state_dir() / "memories.sqlite")
+        from ..routine_store import RoutineStore
+
+        self.routine_store = RoutineStore(_secrets._state_dir() / "routines.sqlite")
         from ..context_tracker import ActionHistory
 
         self.history = ActionHistory()
@@ -704,23 +714,21 @@ class DesktopRunner:
             return
 
         companion_mode = str(settings.get("companion_mode", "standard")).lower()
-        allow_cloud = bool(settings.get("allow_cloud_stt", True))
+        allow_cloud = bool(settings.get("allow_cloud_stt", False))
         local_fallback = discover_local_stt(cfg)
         primary = None
-        if allow_cloud:
+        if allow_cloud and not is_local_spec(cfg.stt):
+            try:
+                primary = make_stt(cfg.stt, cfg)
+            except Exception:
+                primary = local_fallback
+        elif is_local_spec(cfg.stt):
             try:
                 primary = make_stt(cfg.stt, cfg)
             except Exception:
                 primary = local_fallback
         else:
             primary = local_fallback
-            if primary is None:
-                try:
-                    candidate = make_stt(cfg.stt, cfg)
-                    if is_local_spec(cfg.stt):
-                        primary = candidate
-                except Exception:
-                    primary = None
 
         if primary is None and local_fallback is not None:
             primary = local_fallback
@@ -1082,6 +1090,8 @@ class DesktopRunner:
         return True
 
     def _handle_voice_intent(self, intent: VoiceIntent) -> None:
+        if intent.kind == "ignore":
+            return
         self.speaker.stop()
         if intent.kind == "interrupt":
             self._cancel_current_task("user voice stop", wait_s=0.4)
@@ -1231,7 +1241,14 @@ class DesktopRunner:
         self._active_killswitch = killswitch
         decider = get_decider(cfg.decider, cfg)
         backend = (WindowsBackend() if sys.platform == "win32" else DryRunBackend()) if live else DryRunBackend()
+        from ..act import windows_layout
+
+        cur_settings = load_settings()
+        show_cursor = bool(cur_settings.get("visible_cursor", True))
+        windows_layout.set_visible_cursor(show_cursor)
+        windows_layout.set_cursor_speed(str(cur_settings.get("cursor_speed", "natural")))
         executor = Executor(backend, clock, killswitch, live=live)
+        executor.glide_cursor = live and show_cursor
         if live and sys.platform == "win32" and getattr(self, "_ink", None) is not None:
             executor.on_highlight = lambda verb, args: self._ink.draw(verb, args, ttl_s=1.2)
 
@@ -1476,38 +1493,54 @@ class DesktopRunner:
         live = str(settings.get("mode", "live")).lower() == "live"
         vendor, _ = split_spec(cfg.provider)
         raw_request = (display_text or task_text).strip()
-        if vendor not in {"fake", "ollama", "lmstudio", "vllm", "openai-compatible", "chatgpt", "codex"}:
-            if not cfg.api_key(vendor):
-                # Even without an API key, zero-LLM fast commands (tiling, apps, calculator, files,
-                # chained sites, media keys) still execute smoothly!
-                if live and sys.platform == "win32":
-                    from .. import chainer
+        if vendor == "local" or (
+            vendor not in {"fake", "ollama", "lmstudio", "vllm", "openai-compatible", "chatgpt", "codex"}
+            and not cfg.api_key(vendor)
+        ):
+            # Zero-setup offline mode: run the full Tier 3 local brain without ANY API key or external runtime.
+            if sys.platform == "win32" or not live:
+                from .. import chainer
 
-                    t_fast0 = time.perf_counter()
-                    try:
-                        fast_reply = await chainer.try_handle_fast(
-                            raw_request,
-                            live=True,
-                            provider=None,
-                            recent_names=self.recent_names,
-                            memory_store=self.memory_store,
-                            reminder_store=self.reminders,
-                            history=self.history,
-                            shortcut_store=self.shortcuts,
-                            allow_screen_click=False,
-                        )
-                    except Exception:
-                        fast_reply = None
-                    if fast_reply is not None:
-                        self._record_perf("fast", (time.perf_counter() - t_fast0) * 1000.0)
-                        self.memory.add_assistant(fast_reply, action="fast")
-                        self._emit_answer(fast_reply)
-                        self._task_state = "done"
-                        self._emit_state("done", fast_reply[:80])
-                        self._speak_text(fast_reply)
-                        return
-                self._emit_state("error", f"Missing API key for {vendor}")
-                return
+                t_fast0 = time.perf_counter()
+                ink = getattr(self, "_ink", None)
+                highlight_cb = (lambda v, a: ink.draw(v, a, ttl_s=1.5)) if (ink is not None) else None
+                try:
+                    fast_reply = await chainer.try_handle_fast(
+                        raw_request,
+                        live=live,
+                        provider=None,
+                        recent_names=self.recent_names,
+                        memory_store=self.memory_store,
+                        reminder_store=self.reminders,
+                        history=self.history,
+                        shortcut_store=self.shortcuts,
+                        routine_store=self.routine_store,
+                        on_highlight=highlight_cb,
+                        on_confirm=self.on_confirm,
+                        allow_screen_click=False,
+                    )
+                except Exception:
+                    fast_reply = None
+                if fast_reply is not None:
+                    self._record_perf("fast", (time.perf_counter() - t_fast0) * 1000.0)
+                    self.memory.add_assistant(fast_reply, action="fast")
+                    self._emit_answer(fast_reply)
+                    self._task_state = "done"
+                    self._emit_state("done", fast_reply[:80])
+                    self._speak_text(fast_reply)
+                    return
+            offline_msg = (
+                "Local Offline mode is active (no API key needed). "
+                "I can open apps/sites, click and type on screen, tile windows, "
+                "manage tabs/reminders/memory, undo actions, and run routines. "
+                "Add Ollama or an optional API key in Control Center for open-ended screen Q&A."
+            )
+            self.memory.add_assistant(offline_msg, action="local_offline")
+            self._emit_answer(offline_msg)
+            self._task_state = "done"
+            self._emit_state("done", "Local Offline mode · ready")
+            self._speak_text("That needs an optional local model like Ollama or an API key.")
+            return
 
         # Fast-path waterfall before spinning up the full Vision Brain loop:
         # persistent memory, learned shortcuts, tiling, browser tab switch/list,
@@ -1551,6 +1584,8 @@ class DesktopRunner:
 
             fast_provider = get_provider(cfg.provider, cfg)
             t_fast0 = time.perf_counter()
+            ink = getattr(self, "_ink", None)
+            highlight_cb = (lambda v, a: ink.draw(v, a, ttl_s=1.5)) if (ink is not None) else None
             try:
                 fast_reply = await chainer.try_handle_fast(
                     raw_request,
@@ -1561,6 +1596,9 @@ class DesktopRunner:
                     reminder_store=self.reminders,
                     history=self.history,
                     shortcut_store=self.shortcuts,
+                    routine_store=self.routine_store,
+                    on_highlight=highlight_cb,
+                    on_confirm=self.on_confirm,
                     allow_screen_click=True,
                 )
             except Exception:
@@ -1646,7 +1684,14 @@ class DesktopRunner:
         provider = fast_provider if fast_provider is not None else get_provider(cfg.provider, cfg)
         decider = get_decider(cfg.decider, cfg)
         backend = (WindowsBackend() if sys.platform == "win32" else DryRunBackend()) if live else DryRunBackend()
+        from ..act import windows_layout
+
+        cur_settings = load_settings()
+        show_cursor = bool(cur_settings.get("visible_cursor", True))
+        windows_layout.set_visible_cursor(show_cursor)
+        windows_layout.set_cursor_speed(str(cur_settings.get("cursor_speed", "natural")))
         executor = Executor(backend, clock, killswitch, live=live)
+        executor.glide_cursor = live and show_cursor
         if live and sys.platform == "win32" and getattr(self, "_ink", None) is not None:
             executor.on_highlight = lambda verb, args: self._ink.draw(verb, args, ttl_s=1.2)
 
@@ -1687,11 +1732,37 @@ class DesktopRunner:
         async def prompt_confirm(cmd: Command, verdict: Verdict) -> bool:
             nonlocal confirm_grace_until
             prompt = f"{describe_command(cmd)} ({verdict.reason})"
+            ink = getattr(self, "_ink", None)
+            if live and sys.platform == "win32" and ink is not None:
+                el = cmd.args.get("element")
+                if isinstance(el, dict) and all(k in el for k in ("x", "y", "w", "h")):
+                    ink.draw(
+                        "box",
+                        {
+                            "x": int(el["x"]),
+                            "y": int(el["y"]),
+                            "w": max(24, int(el["w"])),
+                            "h": max(24, int(el["h"])),
+                            "color": "#DC2626",
+                        },
+                        ttl_s=8.0,
+                    )
+                    ink.draw(
+                        "label",
+                        {"x": int(el["x"]), "y": max(8, int(el["y"]) - 26), "text": "Confirm action?", "color": "#DC2626"},
+                        ttl_s=8.0,
+                    )
+                elif "x" in cmd.args and "y" in cmd.args:
+                    cx, cy = int(cmd.args["x"]), int(cmd.args["y"])
+                    ink.draw("circle", {"x": cx, "y": cy, "r": 28, "color": "#DC2626"}, ttl_s=8.0)
+                    ink.draw("label", {"x": cx + 30, "y": max(8, cy - 12), "text": "Confirm?", "color": "#DC2626"}, ttl_s=8.0)
             self._emit_state("confirming", prompt)
             confirming_lock.set()
             try:
                 return await asyncio.to_thread(prompt_confirm_sync, prompt)
             finally:
+                if ink is not None:
+                    ink.clear()
                 confirm_grace_until = time.monotonic() + 0.35
                 confirming_lock.clear()
                 self._emit_state("acting", "Continuing...")

@@ -17,10 +17,11 @@ from .voice import stt_failure_reason
 def is_local_spec(spec: str) -> bool:
     """True when an STT spec stays entirely on this machine."""
     vendor, _ = split_spec(spec or "")
-    return local_speech.is_local(spec or "") or vendor in {LOCAL_VENDOR, "fake"}
+    return local_speech.is_local(spec or "") or vendor in {LOCAL_VENDOR, "fake", "sapi", "windows-local"}
 
 _TRAILING_CONTINUATION = frozenset(
     {
+        # Conjunctions, prepositions, articles, possessives
         "and",
         "then",
         "or",
@@ -43,17 +44,48 @@ _TRAILING_CONTINUATION = frozenset(
         "this",
         "my",
         "your",
+        # Thinking fillers (user is mid-sentence deciding what to say)
+        "uh",
+        "um",
+        "erm",
+        "er",
+        "hmm",
+        "like",
+        "well",
+        # Unfinished action verbs awaiting their target
+        "open",
+        "launch",
+        "click",
+        "tap",
+        "search",
+        "find",
+        "google",
+        "play",
+        "move",
+        "put",
+        "snap",
+        "type",
+        "write",
+        "switch",
+        "close",
+        "remind",
+        "remember",
+        "go",
+        "show",
+        "tell",
+        "read",
+        "scroll",
     }
 )
 _DUP_PHRASE = re.compile(r"\b(\w+(?:\s+\w+){0,3})\s+\1\b", re.I)
 
 
 def looks_incomplete(text: str) -> bool:
-    """True when a live partial ends on a conjunction, preposition, or article."""
+    """True when a live partial ends on a conjunction, filler, or unfinished action verb."""
     cleaned = clean_transcript(text).strip()
     if not cleaned:
         return False
-    if cleaned.endswith((",", "...")):
+    if cleaned.endswith((",", "...", "…", "-")):
         return True
     last = re.sub(r"[^\w'-]", "", cleaned.split()[-1]).lower()
     return last in _TRAILING_CONTINUATION
@@ -115,13 +147,17 @@ class STTResult:
 
 
 def discover_local_stt(cfg: Config) -> STT | None:
-    """Return an installed, ready local STT backend if one exists on this machine."""
+    """Return the best ready local STT backend (installed ONNX first, else built-in Windows Speech)."""
     for model_spec in ("parakeet:v3", "canary:180m-flash", "whisper:small", "whisper:turbo"):
         try:
             if local_speech.problem(model_spec) is None and local_speech.installed(model_spec):
                 return make_stt(model_spec, cfg)
         except Exception:
             continue
+    from .windows_stt import WindowsOfflineSTT, available
+
+    if available():
+        return WindowsOfflineSTT()
     return None
 
 

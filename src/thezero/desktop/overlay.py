@@ -18,7 +18,9 @@ from PIL import Image, ImageTk
 
 from .._win32 import ensure_dpi_aware
 from .engine import DesktopRunner, record_mic_until
+from .mascot_bridge import MascotBridge
 from .secrets import load_settings, save_settings
+from .zero_mascot_tk import ZeroMascotAnimator
 
 WDA_EXCLUDEFROMCAPTURE = 0x11
 GWL_EXSTYLE = -20
@@ -464,7 +466,8 @@ class FloatingOverlay:
         self._partial_text = ""
         self._orb_logo: ImageTk.PhotoImage | None = None
         self._app_icon: ImageTk.PhotoImage | None = None
-        self._animator: _OrbAnimator | None = None
+        self._animator: ZeroMascotAnimator | None = None
+        self._mascot_bridge = MascotBridge()
         self._anchor_right = 0
         self._anchor_bottom = 0
         self._display_font = "Segoe UI"
@@ -1038,15 +1041,17 @@ class FloatingOverlay:
             cursor="hand2",
         ).pack(side="right", fill="y")
 
-        # 8. Primary persistent orb canvas (always pinned at bottom-right of overlay window)
+        # 8. Primary persistent ZERO 3D-shaded mascot canvas (replaces the legacy orb)
         self.canvas = tk.Canvas(
-            self.frame, width=68, height=68, bg=bg_key, highlightthickness=0, cursor="hand2"
+            self.frame, width=76, height=76, bg=bg_key, highlightthickness=0, cursor="hand2"
         )
-        self._animator = _OrbAnimator(
+        if self._auto_start_voice:
+            self._mascot_bridge.start()
+        self._animator = ZeroMascotAnimator(
             self.canvas,
-            size=68,
-            logo=self._orb_logo,
+            size=76,
             reduced_motion=not _animations_enabled(),
+            bridge=self._mascot_bridge,
         )
         self._animator.set_state(self._state)
         self._animator.tick()
@@ -1128,18 +1133,18 @@ class FloatingOverlay:
             req_h = max(130, self.card.winfo_reqheight())
             win_h = max(210, req_h + self._s(14))
             self.card.place(x=8, y=win_h - 8, anchor="sw", width=card_w)
-            self.canvas.place(x=win_w - 76, y=win_h - 76)
+            self.canvas.place(x=win_w - 82, y=win_h - 80)
         else:
             self.card.place_forget()
             win_h = 84
             if self._animator is not None and self._animator.hovered:
                 pill_w = max(140, self.hover_pill.winfo_reqwidth())
-                win_w = min(work_w - 16, max(276, pill_w + 98))
-                self.canvas.place(x=win_w - 76, y=win_h - 76)
-                self.hover_pill.place(x=win_w - 86, y=win_h - 42, anchor="e")
+                win_w = min(work_w - 16, max(284, pill_w + 106))
+                self.canvas.place(x=win_w - 82, y=win_h - 80)
+                self.hover_pill.place(x=win_w - 92, y=win_h - 42, anchor="e")
             else:
-                win_w = 276
-                self.canvas.place(x=win_w - 76, y=win_h - 76)
+                win_w = 284
+                self.canvas.place(x=win_w - 82, y=win_h - 80)
                 self.hover_pill.place_forget()
 
         self._anchor_right = max(left + win_w, min(right, self._anchor_right))

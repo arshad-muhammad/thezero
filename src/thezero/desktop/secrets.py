@@ -68,20 +68,22 @@ def _dpapi_unprotect(enc: bytes) -> bytes:
 
 
 DEFAULT_SETTINGS: dict[str, Any] = {
-    "provider": "gemini:gemini-3.1-flash-lite",
+    "provider": "local:offline",
     "decider": "local",
-    "stt": "gemini:gemini-3.1-flash-lite",
+    "stt": "sapi:local",
     "live_provider": "gemini-live:gemini-4-live",
     "companion_mode": "standard",  # "standard" (turn-based Brain) | "live" (Skydive-style LiveAgent)
     "windows_client": "auto",  # "auto" | "python" | "rust"
     "mode": "live",
     "confirmations": False,
+    "visible_cursor": True,
+    "cursor_speed": "natural",
     "account_email": "",
     "voice_mode": "continuous",
     "wake_word": True,
     "hotkey": "ctrl+space",
     "speak_replies": False,
-    "allow_cloud_stt": True,
+    "allow_cloud_stt": False,
     "active_timeout_s": 60,
 }
 

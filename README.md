@@ -60,7 +60,7 @@ For offline `"TheZero"` wake-word detection and ~100 ms local speech recognition
 
 ```powershell
 .\.venv\Scripts\python.exe -m pip install -e ".[local-stt]"
-.\.venv\Scripts\thezero.exe download parakeet:v3
+.\.venv\Scripts\thezero.exe speech-model install parakeet:v3
 ```
 
 Then choose **Parakeet v3 (Offline on this PC)** in the Control Center.

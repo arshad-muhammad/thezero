@@ -60,6 +60,9 @@ def is_speech_like(pcm: bytes) -> bool:
     # Sharp keyboard clicks / desk knocks have high crest factor + extreme ZCR across active samples.
     if active_zcr > 0.55 and crest > 4.0:
         return False
+    # Low-frequency desk thumps, chair bumps, or breath/wind puffs on laptop mics.
+    if active_zcr < 0.015 and crest > 3.2:
+        return False
     return True
 
 
@@ -146,6 +149,7 @@ class EnergyVAD:
     margin_db: float = 12.0  # above the noise floor
     min_db: float = -45.0  # absolute floor for speech
     start_ms: int = 90  # speech needed to open
+    min_speech_ms: int = 0  # minimum total voiced ms in utterance before emitting `end` (0: off)
     hangover_ms: int = 500  # silence needed to close
     noise_escape_ms: int = 750  # steady noise this long after speech closes too (0: off)
     noise_escape_db: float = 10.0  # at least this far below the loudest speech
@@ -158,6 +162,7 @@ class EnergyVAD:
     playback_dbfs: Callable[[], float] | None = None
     neural_vad: SileroVAD | None = None
     _voiced_samples: int = 0
+    _total_voiced_samples: int = 0
     _silent_samples: int = 0
     _steady_samples: int = 0  # how long the sound has been steady and quiet
     _steady_lo: float = 0.0  # the range of levels in that run
@@ -208,6 +213,7 @@ class EnergyVAD:
             self._peak_db = max(self._peak_db, db) if voiced else -120.0
             if self._voiced_samples * 1000 >= self.start_ms * self.rate:
                 self._active = True
+                self._total_voiced_samples = self._voiced_samples
                 self._silent_samples = 0
                 self._steady_samples = 0
                 self._buf = bytearray(b"".join(self._pre))
@@ -216,6 +222,7 @@ class EnergyVAD:
         self._buf.extend(pcm)
         if voiced:
             self._peak_db = max(self._peak_db, db)
+            self._total_voiced_samples += samples
         self._silent_samples = 0 if voiced else self._silent_samples + samples
         self._steady(db, voiced, samples)
         if emit_speech:
@@ -230,9 +237,15 @@ class EnergyVAD:
             or escaped
             or len(self._buf) / 2 / self.rate >= self.max_utterance_s
         ):
-            out.append(VADEvent("end", bytes(self._buf), self._t))
+            too_short = (
+                self.min_speech_ms > 0
+                and self._total_voiced_samples * 1000 < self.min_speech_ms * self.rate
+            )
+            if not too_short:
+                out.append(VADEvent("end", bytes(self._buf), self._t))
             self._active = False
             self._voiced_samples = 0
+            self._total_voiced_samples = 0
             self._peak_db = -120.0
             self._buf = bytearray()
             self._pre = []

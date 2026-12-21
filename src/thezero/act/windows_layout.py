@@ -146,7 +146,10 @@ REGIONS: dict[str, tuple[int, int, int, int]] = {
     "full": (0, 0, 1, 1),
 }
 
+SW_MINIMIZE = 6
+SW_MAXIMIZE = 3
 SW_RESTORE = 9
+WM_CLOSE = 0x0010
 SWP_NOZORDER = 0x0004
 SWP_SHOWWINDOW = 0x0040
 DWMWA_EXTENDED_FRAME_BOUNDS = 9
@@ -170,28 +173,47 @@ VK_MAP = {
     "ctrl": 0x11,
     "alt": 0x12,
     "shift": 0x10,
+    "win": 0x5B,
     "tab": 0x09,
     "space": 0x20,
     "back": 0x08,
     "home": 0x24,
     "end": 0x23,
+    "pgup": 0x21,
+    "pgdn": 0x22,
     "left": 0x25,
+    "up": 0x26,
     "right": 0x27,
+    "down": 0x28,
     "f5": 0x74,
+    "f11": 0x7A,
     "a": 0x41,
     "c": 0x43,
+    "d": 0x44,
     "f": 0x46,
+    "g": 0x47,
+    "h": 0x48,
+    "j": 0x4A,
     "k": 0x4B,
     "l": 0x4C,
     "m": 0x4D,
     "n": 0x4E,
+    "p": 0x50,
+    "r": 0x52,
+    "s": 0x53,
     "t": 0x54,
     "v": 0x56,
     "w": 0x57,
+    "x": 0x58,
+    "y": 0x59,
     "z": 0x5A,
     "plus": 0xBB,
     "minus": 0xBD,
     "zero": 0x30,
+    "period": 0xBE,
+    "volume_mute": 0xAD,
+    "volume_down": 0xAE,
+    "volume_up": 0xAF,
     "media_next": 0xB0,
     "media_prev": 0xB1,
     "media_stop": 0xB2,
@@ -556,6 +578,239 @@ def windows_of(exe: str) -> list[int]:
 
     _user32.EnumWindows(_ENUM_PROC(cb), 0)
     return found
+
+
+def all_user_windows() -> list[tuple[int, str]]:
+    """Return `[(hwnd, title), ...]` of visible top-level windows INCLUDING minimized ones."""
+    if _user32 is None or _ENUM_PROC is None:
+        return []
+    out: list[tuple[int, str]] = []
+
+    def cb(hwnd, _lp):
+        if _user32.IsWindowVisible(hwnd):
+            n = int(_user32.GetWindowTextLengthW(hwnd))
+            if n > 0:
+                buf = ctypes.create_unicode_buffer(n + 1)
+                _user32.GetWindowTextW(hwnd, buf, n + 1)
+                title = buf.value
+                if title.strip().lower() not in SKIP_TITLES and not is_tool_window(int(hwnd)):
+                    out.append((int(hwnd), title))
+        return True
+
+    _user32.EnumWindows(_ENUM_PROC(cb), 0)
+    return out
+
+
+def find_any_window(name: str) -> tuple[int, str]:
+    """Find a running window by title or app hint, including minimized windows."""
+    key = TITLE_HINTS.get((name or "").strip().lower(), (name or "").strip().lower())
+    if not key:
+        return 0, ""
+    for hwnd, title in all_user_windows():
+        if key in title.lower():
+            return hwnd, title
+    # Fallback: match executable basename if available
+    for hwnd, title in all_user_windows():
+        if key in (exe_of(hwnd) or "").lower():
+            return hwnd, title
+    return 0, ""
+
+
+def minimize_window(hwnd: int) -> bool:
+    if _user32 is None or not hwnd or not _is_valid_window(hwnd):
+        return False
+    return bool(_user32.ShowWindow(int(hwnd), SW_MINIMIZE) or True)
+
+
+def maximize_window(hwnd: int) -> bool:
+    if _user32 is None or not hwnd or not _is_valid_window(hwnd):
+        return False
+    _user32.ShowWindow(int(hwnd), SW_MAXIMIZE)
+    focus_window(int(hwnd))
+    return True
+
+
+def restore_window(hwnd: int) -> bool:
+    if _user32 is None or not hwnd or not _is_valid_window(hwnd):
+        return False
+    _user32.ShowWindow(int(hwnd), SW_RESTORE)
+    focus_window(int(hwnd))
+    return True
+
+
+def close_window(hwnd: int) -> bool:
+    if _user32 is None or not hwnd or not _is_valid_window(hwnd):
+        return False
+    return bool(_user32.PostMessageW(int(hwnd), WM_CLOSE, 0, 0))
+
+
+def minimize_all_windows() -> int:
+    """Minimize all visible user windows (excluding TheZero overlay & shell)."""
+    if _user32 is None:
+        return 0
+    wins = [(h, t) for h, t in visible_windows() if t.strip().lower() not in SKIP_TITLES and not is_tool_window(h)]
+    count = 0
+    for h, _t in wins:
+        if "thezero" in _t.lower():
+            continue
+        _user32.ShowWindow(int(h), SW_MINIMIZE)
+        count += 1
+    if count == 0:
+        send_key("win", "d")
+    return count
+
+
+def restore_all_windows() -> int:
+    """Restore minimized user windows (excluding TheZero overlay & shell)."""
+    if _user32 is None:
+        return 0
+    count = 0
+    for h, t in all_user_windows():
+        if _user32.IsIconic(h) and "thezero" not in t.lower():
+            _user32.ShowWindow(int(h), SW_RESTORE)
+            count += 1
+    return count
+
+
+def toggle_always_on_top(hwnd: int) -> bool:
+    """Toggle `WS_EX_TOPMOST` on `hwnd`."""
+    if _user32 is None or not hwnd or not _is_valid_window(hwnd):
+        return False
+    ex = int(_user32.GetWindowLongW(int(hwnd), GWL_EXSTYLE))
+    is_top = bool(ex & 0x00000008)  # WS_EX_TOPMOST
+    insert_after = ctypes.c_void_p(-2 if is_top else -1)  # HWND_NOTOPMOST / HWND_TOPMOST
+    return bool(_user32.SetWindowPos(int(hwnd), insert_after, 0, 0, 0, 0, 0x0001 | 0x0002))  # SWP_NOSIZE|SWP_NOMOVE
+
+
+def center_window(hwnd: int) -> bool:
+    """Center `hwnd` inside the primary monitor's work area."""
+    if _user32 is None or not hwnd or not _is_valid_window(hwnd):
+        return False
+    rect = get_window_rect(hwnd)
+    if rect is None:
+        return False
+    w, h = rect[2] - rect[0], rect[3] - rect[1]
+    wa = (ctypes.c_long * 4)()
+    if not _user32.SystemParametersInfoW(SPI_GETWORKAREA, 0, ctypes.byref(wa), 0):
+        return False
+    wl, wt, wr, wb = int(wa[0]), int(wa[1]), int(wa[2]), int(wa[3])
+    nx = wl + max(0, (wr - wl - w) // 2)
+    ny = wt + max(0, (wb - wt - h) // 2)
+    with PhysicalPixels():
+        return bool(_user32.MoveWindow(int(hwnd), nx, ny, w, h, True))
+
+
+def resize_window(hwnd: int, scale_w: float, scale_h: float) -> bool:
+    """Resize `hwnd` proportionally while keeping it centered on its current center."""
+    if _user32 is None or not hwnd or not _is_valid_window(hwnd):
+        return False
+    rect = get_window_rect(hwnd)
+    if rect is None:
+        return False
+    l, t, r, b = rect
+    w, h = max(240, int((r - l) * scale_w)), max(180, int((b - t) * scale_h))
+    cx, cy = (l + r) // 2, (t + b) // 2
+    with PhysicalPixels():
+        return bool(_user32.MoveWindow(int(hwnd), cx - w // 2, cy - h // 2, w, h, True))
+
+
+def minimize_except_current() -> int:
+    if _user32 is None:
+        return 0
+    cur_h, _cur_t = target_window()
+    n = 0
+    for h, t in visible_windows():
+        if h == cur_h or t.strip().lower() in SKIP_TITLES or is_tool_window(h) or "thezero" in t.lower():
+            continue
+        _user32.ShowWindow(int(h), SW_MINIMIZE)
+        n += 1
+    return n
+
+
+def maximize_all_windows() -> int:
+    if _user32 is None:
+        return 0
+    n = 0
+    for h, t in all_user_windows():
+        if "thezero" in t.lower():
+            continue
+        _user32.ShowWindow(int(h), SW_MAXIMIZE)
+        n += 1
+    return n
+
+
+def cascade_windows() -> int:
+    if _user32 is None:
+        return 0
+    wins = [(h, t) for h, t in visible_windows() if t.strip().lower() not in SKIP_TITLES and not is_tool_window(h) and "thezero" not in t.lower()]
+    if not wins:
+        return 0
+    wa = (ctypes.c_long * 4)()
+    _user32.SystemParametersInfoW(SPI_GETWORKAREA, 0, ctypes.byref(wa), 0)
+    wl, wt, wr, wb = int(wa[0]), int(wa[1]), int(wa[2]), int(wa[3])
+    w, h = max(640, int((wr - wl) * 0.65)), max(420, int((wb - wt) * 0.68))
+    with PhysicalPixels():
+        for i, (hwnd, _t) in enumerate(wins[:10]):
+            _user32.ShowWindow(int(hwnd), SW_RESTORE)
+            _user32.MoveWindow(int(hwnd), wl + i * 32, wt + i * 32, w, h, True)
+    return min(len(wins), 10)
+
+
+def tile_orientation(orient: str = "horizontal") -> int:
+    if _user32 is None:
+        return 0
+    wins = [(h, t) for h, t in visible_windows() if t.strip().lower() not in SKIP_TITLES and not is_tool_window(h) and "thezero" not in t.lower()][:6]
+    if not wins:
+        return 0
+    wa = (ctypes.c_long * 4)()
+    _user32.SystemParametersInfoW(SPI_GETWORKAREA, 0, ctypes.byref(wa), 0)
+    wl, wt, wr, wb = int(wa[0]), int(wa[1]), int(wa[2]), int(wa[3])
+    n = len(wins)
+    with PhysicalPixels():
+        for i, (hwnd, _t) in enumerate(wins):
+            _user32.ShowWindow(int(hwnd), SW_RESTORE)
+            if orient == "vertical":
+                cw = (wr - wl) // n
+                _user32.MoveWindow(int(hwnd), wl + i * cw, wt, cw, wb - wt, True)
+            else:
+                ch = (wb - wt) // n
+                _user32.MoveWindow(int(hwnd), wl, wt + i * ch, wr - wl, ch, True)
+    return n
+
+
+def close_all_of_app(name: str) -> int:
+    if _user32 is None:
+        return 0
+    key = TITLE_HINTS.get((name or "").strip().lower(), (name or "").strip().lower())
+    if not key:
+        return 0
+    n = 0
+    for h, t in all_user_windows():
+        if key in t.lower() or key in (exe_of(h) or "").lower():
+            if _user32.PostMessageW(int(h), WM_CLOSE, 0, 0):
+                n += 1
+    return n
+
+
+def lock_screen() -> bool:
+    if _user32 is None:
+        return False
+    try:
+        return bool(_user32.LockWorkStation())
+    except Exception:
+        return False
+
+
+def scroll_wheel(notches: int) -> bool:
+    """Scroll vertically at the current cursor position (negative = down, positive = up)."""
+    if _user32 is None:
+        return False
+    try:
+        from .windows import MOUSEEVENTF_WHEEL, WHEEL_DELTA, _mouse_input
+
+        return _call_send_input([_mouse_input(MOUSEEVENTF_WHEEL, data=int(notches) * WHEEL_DELTA)]) == 1
+    except Exception:
+        return False
 
 
 def visible_windows() -> list[tuple[int, str]]:
@@ -1127,31 +1382,365 @@ def tile_existing(app: str = "", count: int = 0) -> dict:
     }
 
 
-def glide_cursor(x: int, y: int, dur: float = 0.28, steps: int = 16) -> None:
-    """Smoothly glide the cursor to `(x, y)` in physical screen pixels."""
+_VISIBLE_CURSOR: bool = True
+_CURSOR_SPEED: str = "natural"  # "fast" | "natural" | "demo"
+
+_SPEED_PRESETS: dict[str, tuple[float, float, float, float]] = {
+    # preset: (min_dur_s, max_dur_s, arc_ratio, max_arc_px)
+    "fast": (0.07, 0.18, 0.03, 20.0),
+    "natural": (0.12, 0.38, 0.08, 48.0),
+    "demo": (0.28, 0.70, 0.12, 72.0),
+}
+
+
+def set_visible_cursor(enabled: bool) -> None:
+    """Enable or disable smooth visible cursor gliding globally."""
+    global _VISIBLE_CURSOR
+    _VISIBLE_CURSOR = bool(enabled)
+
+
+def visible_cursor_enabled() -> bool:
+    return _VISIBLE_CURSOR
+
+
+def set_cursor_speed(speed: str) -> None:
+    """Configure cursor glide speed preset: 'fast', 'natural', or 'demo'."""
+    global _CURSOR_SPEED
+    key = (speed or "natural").strip().lower()
+    _CURSOR_SPEED = key if key in _SPEED_PRESETS else "natural"
+
+
+def get_cursor_speed() -> str:
+    return _CURSOR_SPEED
+
+
+def _auto_glide_params(dist: float, speed: str | None = None) -> tuple[float, int, float]:
+    """Return `(duration_s, steps, arc_px)` scaled by distance and speed preset."""
+    min_d, max_d, ratio, max_arc = _SPEED_PRESETS.get((speed or _CURSOR_SPEED).lower(), _SPEED_PRESETS["natural"])
+    frac = max(0.0, min(1.0, dist / 1400.0))
+    dur = min_d + (max_d - min_d) * frac
+    steps = max(8, min(32, round(dur / 0.015)))
+    arc = min(max_arc, dist * ratio) if dist >= 60.0 else 0.0
+    return dur, steps, arc
+
+
+def get_window_rect(hwnd: int) -> tuple[int, int, int, int] | None:
+    """Return `(left, top, right, bottom)` in physical pixels for `hwnd`, or None."""
+    if _user32 is None or not hwnd or not _is_valid_window(hwnd):
+        return None
+    with PhysicalPixels():
+        rect = (ctypes.c_long * 4)()
+        if not _user32.GetWindowRect(int(hwnd), ctypes.byref(rect)):
+            return None
+        return int(rect[0]), int(rect[1]), int(rect[2]), int(rect[3])
+
+
+def restore_window_rect(hwnd: int, rect: tuple[int, int, int, int]) -> bool:
+    """Restore `hwnd` to an exact `(left, top, right, bottom)` physical pixel rectangle."""
+    if _user32 is None or not hwnd or not _is_valid_window(hwnd):
+        return False
+    left, top, right, bottom = (int(v) for v in rect)
+    w, h = right - left, bottom - top
+    if w < 40 or h < 40:
+        return False
+    with PhysicalPixels():
+        return bool(_user32.MoveWindow(int(hwnd), left, top, w, h, True))
+
+
+_mouse_u32 = None
+
+
+def _call_send_input(inputs: list) -> int:
+    """Invoke Win32 SendInput for `windows.INPUT` without mutating `_user32.SendInput.argtypes`."""
+    global _mouse_u32
+    from .windows import INPUT
+
+    if _mouse_u32 is None:
+        u = ctypes.WinDLL("user32", use_last_error=True)
+        u.SendInput.argtypes = [wintypes.UINT, ctypes.POINTER(INPUT), ctypes.c_int]
+        u.SendInput.restype = wintypes.UINT
+        _mouse_u32 = u
+    arr = (INPUT * len(inputs))(*inputs)
+    return int(_mouse_u32.SendInput(len(inputs), arr, ctypes.sizeof(INPUT)))
+
+
+def _send_tagged_move(x: int, y: int) -> bool:
+    """Move cursor to physical screen `(x, y)` via SendInput tagged with `OUR_TAG`."""
     if _user32 is None:
-        return
+        return False
+    try:
+        from .windows import (
+            MOUSEEVENTF_ABSOLUTE,
+            MOUSEEVENTF_MOVE,
+            MOUSEEVENTF_VIRTUALDESK,
+            SM_CXVIRTUALSCREEN,
+            SM_CYVIRTUALSCREEN,
+            SM_XVIRTUALSCREEN,
+            SM_YVIRTUALSCREEN,
+            _mouse_input,
+            normalize_absolute,
+        )
+
+        left = int(_user32.GetSystemMetrics(SM_XVIRTUALSCREEN))
+        top = int(_user32.GetSystemMetrics(SM_YVIRTUALSCREEN))
+        width = int(_user32.GetSystemMetrics(SM_CXVIRTUALSCREEN))
+        height = int(_user32.GetSystemMetrics(SM_CYVIRTUALSCREEN))
+        if width <= 1 or height <= 1:
+            return bool(_user32.SetCursorPos(int(x), int(y)))
+        nx, ny = normalize_absolute(float(x), float(y), left, top, width, height)
+        inp = _mouse_input(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, nx, ny)
+        if _call_send_input([inp]) == 1:
+            return True
+    except Exception:
+        pass
+    return bool(_user32.SetCursorPos(int(x), int(y)))
+
+
+def _send_tagged_click() -> bool:
+    """Send a left mouse click tagged with `OUR_TAG` via SendInput (falls back to mouse_event)."""
+    if _user32 is None:
+        return False
+    try:
+        from .windows import MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, _mouse_input
+
+        sent = _call_send_input([_mouse_input(MOUSEEVENTF_LEFTDOWN)])
+        time.sleep(0.04)
+        sent += _call_send_input([_mouse_input(MOUSEEVENTF_LEFTUP)])
+        if sent == 2:
+            return True
+    except Exception:
+        pass
+    _user32.mouse_event(0x0002, 0, 0, 0, OUR_TAG)  # LEFTDOWN
+    time.sleep(0.04)
+    _user32.mouse_event(0x0004, 0, 0, 0, OUR_TAG)  # LEFTUP
+    return True
+
+
+def glide_cursor(
+    x: int,
+    y: int,
+    dur: float | None = None,
+    steps: int | None = None,
+    stop_check=None,
+    *,
+    arc: bool = True,
+) -> bool:
+    """Smoothly glide the cursor to `(x, y)` in physical screen pixels.
+
+    Scales duration and a gentle quadratic Bezier arc by travel distance and
+    the active `cursor_speed` preset (`fast`, `natural`, `demo`). Uses tagged
+    `SendInput` events so `UserInputMonitor` ignores agent motion, and checks
+    `stop_check()` on every step for immediate `Esc x2` cancellation.
+    """
+    if _user32 is None:
+        return False
+    if stop_check is not None and stop_check():
+        return False
     with PhysicalPixels():
         p = (ctypes.c_long * 2)()
         _user32.GetCursorPos(ctypes.byref(p))
-        sx, sy = p[0], p[1]
-        n = max(1, steps)
-        dt = dur / n
-        for i in range(1, n + 1):
-            t = i / n
+        sx, sy = int(p[0]), int(p[1])
+        tx, ty = int(x), int(y)
+        dx, dy = tx - sx, ty - sy
+        dist = math.hypot(dx, dy)
+        if dist <= 2.5:
+            return True
+
+        auto_dur, auto_steps, auto_arc = _auto_glide_params(dist)
+        use_dur = auto_dur if dur is None else max(0.0, float(dur))
+        use_steps = auto_steps if steps is None else max(1, int(steps))
+        arc_px = auto_arc if (arc and dist >= 60.0) else 0.0
+
+        # Quadratic Bezier control point offset slightly perpendicular to travel line.
+        if arc_px > 0.0 and dist > 0.0:
+            nx, ny = -dy / dist, dx / dist
+            sign = 1.0 if (dx >= 0) else -1.0
+            cx = (sx + tx) * 0.5 + nx * arc_px * sign
+            cy = (sy + ty) * 0.5 + ny * arc_px * sign
+        else:
+            cx, cy = (sx + tx) * 0.5, (sy + ty) * 0.5
+
+        dt = use_dur / use_steps
+        for i in range(1, use_steps + 1):
+            if stop_check is not None and stop_check():
+                return False
+            t = i / use_steps
             e = t * t * (3 - 2 * t)
-            _user32.SetCursorPos(int(sx + (x - sx) * e), int(sy + (y - sy) * e))
-            if dt > 0:
+            inv = 1.0 - e
+            px = inv * inv * sx + 2.0 * inv * e * cx + e * e * tx
+            py = inv * inv * sy + 2.0 * inv * e * cy + e * e * ty
+            _send_tagged_move(round(px), round(py))
+            if dt > 0 and i < use_steps:
                 time.sleep(dt)
+    return True
 
 
-def glide_click(x: int, y: int, dur: float = 0.30) -> None:
-    """Smoothly glide to `(x, y)` and perform a real left click."""
+def glide_to_window(
+    hwnd: int = 0,
+    dur: float | None = None,
+    steps: int | None = None,
+    stop_check=None,
+) -> bool:
+    """Smoothly glide the cursor to the center of `hwnd` (or the foreground window)."""
+    if _user32 is None or not _VISIBLE_CURSOR:
+        return False
+    if stop_check is not None and stop_check():
+        return False
+    target = int(hwnd or 0)
+    if target <= 0:
+        try:
+            target = int(_user32.GetForegroundWindow() or 0)
+        except Exception:
+            return False
+    rect = get_window_rect(target)
+    if rect is None:
+        return False
+    left, top, right, bottom = rect
+    if right - left < 40 or bottom - top < 40:
+        return False
+    cx = left + (right - left) // 2
+    cy = top + (bottom - top) // 2
+    return glide_cursor(cx, cy, dur=dur, steps=steps, stop_check=stop_check)
+
+
+def glide_to_new_window(
+    before_hwnd: int = 0,
+    timeout_s: float = 1.4,
+    stop_check=None,
+) -> int:
+    """Wait briefly for a new foreground window (different from `before_hwnd`) and glide to it."""
+    if _user32 is None or not _VISIBLE_CURSOR:
+        return 0
+    deadline = time.monotonic() + max(0.0, float(timeout_s))
+    target = 0
+    while True:
+        if stop_check is not None and stop_check():
+            return 0
+        try:
+            cur = int(_user32.GetForegroundWindow() or 0)
+        except Exception:
+            cur = 0
+        if cur and cur != int(before_hwnd or 0) and _is_valid_window(cur):
+            target = cur
+            break
+        if time.monotonic() >= deadline:
+            target = cur if (cur and _is_valid_window(cur)) else 0
+            break
+        time.sleep(0.05)
+    if target:
+        glide_to_window(target, stop_check=stop_check)
+    return target
+
+
+def glide_click(x: int, y: int, dur: float = 0.30, stop_check=None) -> bool:
+    """Smoothly glide to `(x, y)` and perform a real tagged left click."""
     if _user32 is None:
-        return
-    glide_cursor(x, y, dur=dur, steps=18)
+        return False
+    if not glide_cursor(x, y, dur=dur, steps=18, stop_check=stop_check):
+        return False
     with PhysicalPixels():
         time.sleep(0.05)
-        _user32.mouse_event(0x0002, 0, 0, 0, OUR_TAG)  # LEFTDOWN
+        if stop_check is not None and stop_check():
+            return False
+        return _send_tagged_click()
+
+
+def _send_tagged_button(button: str = "left", count: int = 1) -> bool:
+    """Send tagged left/right/middle single or double click via SendInput."""
+    if _user32 is None:
+        return False
+    btn = (button or "left").strip().lower()
+    clicks = max(1, min(3, int(count)))
+    try:
+        from .windows import BUTTON_DOWN, BUTTON_UP, _mouse_input
+
+        down_flag = BUTTON_DOWN.get(btn, BUTTON_DOWN["left"])
+        up_flag = BUTTON_UP.get(btn, BUTTON_UP["left"])
+        for i in range(clicks):
+            sent = _call_send_input([_mouse_input(down_flag)])
+            time.sleep(0.03)
+            sent += _call_send_input([_mouse_input(up_flag)])
+            if sent != 2:
+                return False
+            if i + 1 < clicks:
+                time.sleep(0.06)
+        return True
+    except Exception:
+        return False
+
+
+def glide_click_button(
+    x: int,
+    y: int,
+    *,
+    button: str = "left",
+    count: int = 1,
+    dur: float | None = None,
+    stop_check=None,
+) -> bool:
+    """Smoothly glide to `(x, y)` and click `button` `count` times (tagged)."""
+    if _user32 is None:
+        return False
+    if not glide_cursor(x, y, dur=dur, stop_check=stop_check):
+        return False
+    with PhysicalPixels():
         time.sleep(0.04)
-        _user32.mouse_event(0x0004, 0, 0, 0, OUR_TAG)  # LEFTUP
+        if stop_check is not None and stop_check():
+            return False
+        return _send_tagged_button(button=button, count=count)
+
+
+def glide_double_click(x: int, y: int, dur: float | None = None, stop_check=None) -> bool:
+    return glide_click_button(x, y, button="left", count=2, dur=dur, stop_check=stop_check)
+
+
+def glide_right_click(x: int, y: int, dur: float | None = None, stop_check=None) -> bool:
+    return glide_click_button(x, y, button="right", count=1, dur=dur, stop_check=stop_check)
+
+
+def glide_hover(x: int, y: int, dur: float | None = None, stop_check=None) -> bool:
+    return glide_cursor(x, y, dur=dur, stop_check=stop_check)
+
+
+def glide_drag(
+    x1: int,
+    y1: int,
+    x2: int,
+    y2: int,
+    *,
+    button: str = "left",
+    dur: float = 0.35,
+    stop_check=None,
+) -> bool:
+    """Smoothly drag from `(x1, y1)` to `(x2, y2)`, always releasing the mouse button."""
+    if _user32 is None:
+        return False
+    if not glide_cursor(x1, y1, stop_check=stop_check):
+        return False
+    from .windows import BUTTON_DOWN, BUTTON_UP, _mouse_input
+
+    btn = (button or "left").strip().lower()
+    down_flag = BUTTON_DOWN.get(btn, BUTTON_DOWN["left"])
+    up_flag = BUTTON_UP.get(btn, BUTTON_UP["left"])
+    with PhysicalPixels():
+        if stop_check is not None and stop_check():
+            return False
+        if _call_send_input([_mouse_input(down_flag)]) != 1:
+            return False
+        try:
+            time.sleep(0.05)
+            return glide_cursor(x2, y2, dur=dur, steps=18, stop_check=stop_check, arc=False)
+        finally:
+            time.sleep(0.03)
+            _call_send_input([_mouse_input(up_flag)])
+
+
+def scroll_at(x: int, y: int, notches: int, *, stop_check=None) -> bool:
+    """Move cursor over `(x, y)` and scroll `notches` (positive=up, negative=down)."""
+    if _user32 is None:
+        return False
+    if not glide_cursor(x, y, stop_check=stop_check):
+        return False
+    if stop_check is not None and stop_check():
+        return False
+    return scroll_wheel(notches)

@@ -8,6 +8,7 @@ import os
 import queue
 import shutil
 import subprocess
+import sys
 import threading
 import webbrowser
 from http import HTTPStatus
@@ -140,15 +141,16 @@ _DASHBOARD_HTML = """<!doctype html>
         <p class="sub">Pick any cloud or local model. Saved immediately.</p>
         <label for="vendor">Provider</label>
         <select id="vendor" onchange="syncDefaults()">
+          <option value="local">Local Offline (Zero Setup, No API Key)</option>
+          <option value="ollama">Ollama (Local Vision Model)</option>
           <option value="gemini">Google Gemini</option>
           <option value="openai">OpenAI</option>
           <option value="anthropic">Anthropic Claude</option>
           <option value="openrouter">OpenRouter</option>
           <option value="deepseek">DeepSeek</option>
-          <option value="ollama">Ollama (Local)</option>
         </select>
         <label for="model">Model ID</label>
-        <input id="model" value="gemini-3.1-flash-lite" />
+        <input id="model" value="offline" />
         <label for="apiKey">API Key (DPAPI-encrypted locally)</label>
         <input id="apiKey" type="password" placeholder="Paste key (leave blank to keep saved)" />
         <div class="row">
@@ -163,10 +165,11 @@ _DASHBOARD_HTML = """<!doctype html>
         <p class="sub">Choose how TheZero hears you and executes actions.</p>
         <label for="stt">Speech-to-Text</label>
         <select id="stt">
+          <option value="sapi:local">Built-in Windows Offline Speech (0 MB, Zero Setup)</option>
+          <option value="parakeet:v3">Parakeet v3 (Offline ONNX, Best Accuracy)</option>
+          <option value="whisper-local">Whisper Local (127.0.0.1:8178)</option>
           <option value="gemini:gemini-3.1-flash-lite">Gemini STT (uses Gemini key)</option>
           <option value="openai:gpt-4o-mini-transcribe">OpenAI Transcribe (uses OpenAI key)</option>
-          <option value="parakeet:v3">Parakeet v3 (Offline on this PC)</option>
-          <option value="whisper-local">Whisper Local (127.0.0.1:8178)</option>
         </select>
         <label for="voiceMode">Listening Mode</label>
         <select id="voiceMode">
@@ -230,6 +233,17 @@ _DASHBOARD_HTML = """<!doctype html>
           <option value="false">Auto-run Return &amp; clicks (hard deny &amp; Close still ask)</option>
           <option value="true">Ask before every Return / Send / Delete</option>
         </select>
+        <label for="visibleCursor">Cursor Movement</label>
+        <select id="visibleCursor">
+          <option value="true">On — smoothly glide cursor to clicks, selections &amp; opened windows</option>
+          <option value="false">Off — instant actions without cursor animation</option>
+        </select>
+        <label for="cursorSpeed">Cursor Speed</label>
+        <select id="cursorSpeed">
+          <option value="fast">Fast (snappy daily driving)</option>
+          <option value="natural">Natural (distance-scaled smooth arc)</option>
+          <option value="demo">Demo / Slow (easy to follow on screen)</option>
+        </select>
         <div class="row">
           <button class="btn btn-ghost" onclick="saveConfig()">Apply Mode</button>
         </div>
@@ -278,12 +292,13 @@ _DASHBOARD_HTML = """<!doctype html>
 
   <script>
     const MODEL_DEFAULTS = {
+      local: "offline",
+      ollama: "thezero-brain",
       gemini: "gemini-3.1-flash-lite",
       openai: "gpt-6-luna",
       anthropic: "claude-haiku-5-5",
       openrouter: "google/gemini-3.1-flash-lite",
       deepseek: "deepseek-flash",
-      ollama: "qwen3-vl:8b",
     };
 
     function syncDefaults() {
@@ -294,10 +309,10 @@ _DASHBOARD_HTML = """<!doctype html>
     async function refresh() {
       const r = await fetch("/api/status");
       const data = await r.json();
-      const [v, m] = (data.settings.provider || "gemini:gemini-3.1-flash-lite").split(":", 2);
-      document.getElementById("vendor").value = v || "gemini";
+      const [v, m] = (data.settings.provider || "local:offline").split(":", 2);
+      document.getElementById("vendor").value = v || "local";
       document.getElementById("model").value = m || MODEL_DEFAULTS[v] || "";
-      document.getElementById("stt").value = data.settings.stt || "gemini:gemini-3.1-flash-lite";
+      document.getElementById("stt").value = data.settings.stt || "sapi:local";
       document.getElementById("voiceMode").value = data.settings.voice_mode || "continuous";
       document.getElementById("wakeWord").value = String(data.settings.wake_word !== false);
       document.getElementById("hotkey").value = data.settings.hotkey ?? "ctrl+space";
@@ -308,8 +323,10 @@ _DASHBOARD_HTML = """<!doctype html>
       document.getElementById("companionMode").value = data.settings.companion_mode || "standard";
       document.getElementById("liveProvider").value = data.settings.live_provider || "gemini-live:gemini-4-live";
       document.getElementById("confirmations").value = String(data.settings.confirmations === true);
-      const saved = data.saved_vendors.length ? "Saved keys: " + data.saved_vendors.join(", ") : "No API keys saved yet.";
-      document.getElementById("keyStatus").textContent = saved + (data.settings.account_email ? " · Account: " + data.settings.account_email : "");
+      document.getElementById("visibleCursor").value = String(data.settings.visible_cursor !== false);
+      document.getElementById("cursorSpeed").value = data.settings.cursor_speed || "natural";
+      const saved = data.saved_vendors.length ? "Saved keys: " + data.saved_vendors.join(", ") : "100% Local Offline — no API key required.";
+      document.getElementById("keyStatus").textContent = (v === "local" ? "100% Local Offline — zero API keys or external servers needed." : saved) + (data.settings.account_email ? " · Account: " + data.settings.account_email : "");
       refreshBrainPanels();
     }
 
@@ -398,6 +415,8 @@ _DASHBOARD_HTML = """<!doctype html>
         companion_mode: document.getElementById("companionMode").value,
         live_provider: document.getElementById("liveProvider").value.trim() || "gemini-live:gemini-4-live",
         confirmations: document.getElementById("confirmations").value === "true",
+        visible_cursor: document.getElementById("visibleCursor").value === "true",
+        cursor_speed: document.getElementById("cursorSpeed").value || "natural",
         vendor,
         api_key: apiKey,
       };
@@ -485,6 +504,30 @@ def _make_handler(overlay: FloatingOverlay):
                 self.end_headers()
                 self.wfile.write(raw)
                 return
+            if path == "/mascot" or path.startswith("/mascot/"):
+                mascot_dir = (Path(__file__).resolve().parents[3] / "zero-mascot").resolve()
+                rel = "index.html" if path in ("/mascot", "/mascot/") else path.removeprefix("/mascot/").lstrip("/")
+                target = (mascot_dir / rel).resolve()
+                if (mascot_dir not in target.parents and target != mascot_dir) or not target.is_file():
+                    self.send_error(HTTPStatus.NOT_FOUND, "Mascot asset not found")
+                    return
+                ext = target.suffix.lower()
+                mime = {
+                    ".html": "text/html; charset=utf-8",
+                    ".js": "application/javascript; charset=utf-8",
+                    ".mjs": "application/javascript; charset=utf-8",
+                    ".json": "application/json; charset=utf-8",
+                    ".css": "text/css; charset=utf-8",
+                    ".png": "image/png",
+                    ".svg": "image/svg+xml",
+                }.get(ext, "application/octet-stream")
+                raw = target.read_bytes()
+                self.send_response(200)
+                self.send_header("Content-Type", mime)
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
             if path.startswith("/assets/"):
                 name = path.removeprefix("/assets/")
                 if name in {"logo-bg.png", "logo-text.png", "logo-transparent.png"}:
@@ -506,6 +549,11 @@ def _make_handler(overlay: FloatingOverlay):
                         "ok": True,
                         "settings": load_settings(),
                         "saved_vendors": sorted(load_keys().keys()),
+                        "local_capabilities": {
+                            "windows_stt": sys.platform == "win32",
+                            "winrt_ocr": sys.platform == "win32",
+                            "ollama_installed": shutil.which("ollama") is not None,
+                        },
                         "snapshot": snap,
                     },
                 )
@@ -514,15 +562,31 @@ def _make_handler(overlay: FloatingOverlay):
                 snap = overlay.runner.snapshot() if getattr(overlay, "runner", None) is not None else {}
                 self._json(200, {"ok": True, "metrics": snap.get("metrics", {})})
                 return
+            if path == "/api/diagnostics":
+                from ..diagnostics import global_diagnostics
+
+                diag = global_diagnostics()
+                self._json(200, {"ok": True, "summary": diag.summary(), "recent": diag.recent(limit=40)})
+                return
             if path == "/api/memories":
                 runner = getattr(overlay, "runner", None)
                 items = runner.memory_store.list_active(limit=100) if (runner is not None and getattr(runner, "memory_store", None) is not None) else []
                 self._json(200, {"ok": True, "memories": items})
                 return
+            if path == "/api/memories/export":
+                runner = getattr(overlay, "runner", None)
+                items = runner.memory_store.export_all() if (runner is not None and getattr(runner, "memory_store", None) is not None) else []
+                self._json(200, {"ok": True, "count": len(items), "memories": items})
+                return
             if path == "/api/shortcuts":
                 runner = getattr(overlay, "runner", None)
                 items = runner.shortcuts.list_all(limit=100) if (runner is not None and getattr(runner, "shortcuts", None) is not None) else []
                 self._json(200, {"ok": True, "shortcuts": items})
+                return
+            if path == "/api/routines":
+                runner = getattr(overlay, "runner", None)
+                items = runner.routine_store.list_all(limit=100) if (runner is not None and getattr(runner, "routine_store", None) is not None) else []
+                self._json(200, {"ok": True, "routines": items})
                 return
             if path == "/api/reminders":
                 from ..reminders import format_fire_time
@@ -582,6 +646,10 @@ def _make_handler(overlay: FloatingOverlay):
                 if vendor and api_key:
                     save_key(vendor, api_key)
                 saved = save_settings(body)
+                from ..act import windows_layout
+
+                windows_layout.set_visible_cursor(bool(saved.get("visible_cursor", True)))
+                windows_layout.set_cursor_speed(str(saved.get("cursor_speed", "natural")))
                 apply_keys_to_env(overwrite=bool(api_key))
                 if overlay.root is not None:
                     overlay.root.after(0, lambda: overlay.mode_var.set(str(saved.get("mode", "live")).upper()))
@@ -629,6 +697,25 @@ def _make_handler(overlay: FloatingOverlay):
                     return
                 self._json(200, {"ok": True, "deleted": runner.memory_store.forget(target)})
                 return
+            if path == "/api/memories/edit":
+                runner = getattr(overlay, "runner", None)
+                mid = str(body.get("id") or "").strip()
+                content = str(body.get("content") or "").strip()
+                if runner is None or not mid or not content:
+                    self._json(400, {"error": "id and content are required"})
+                    return
+                res = runner.memory_store.edit(mid, content, category=body.get("category"))
+                self._json(200, {"ok": res.get("status") == "updated", "memory": res})
+                return
+            if path == "/api/memories/clear":
+                runner = getattr(overlay, "runner", None)
+                if runner is None:
+                    self._json(503, {"error": "runner unavailable"})
+                    return
+                cat = str(body.get("category") or "").strip()
+                deleted = runner.memory_store.clear_category(cat) if cat else runner.memory_store.clear_all()
+                self._json(200, {"ok": True, "deleted": deleted, "category": cat or "all"})
+                return
             if path == "/api/shortcuts/delete":
                 runner = getattr(overlay, "runner", None)
                 sid = str(body.get("id") or "").strip()
@@ -636,6 +723,45 @@ def _make_handler(overlay: FloatingOverlay):
                     self._json(400, {"error": "id is required"})
                     return
                 self._json(200, {"ok": True, "deleted": runner.shortcuts.delete(sid)})
+                return
+            if path == "/api/routines":
+                runner = getattr(overlay, "runner", None)
+                name = str(body.get("name") or "").strip()
+                steps = body.get("steps")
+                if runner is None or not name or not isinstance(steps, list) or not steps:
+                    self._json(400, {"error": "name and non-empty steps list are required"})
+                    return
+                self._json(200, {"ok": True, "routine": runner.routine_store.save(name, [str(s) for s in steps])})
+                return
+            if path == "/api/routines/delete":
+                runner = getattr(overlay, "runner", None)
+                target = str(body.get("id") or body.get("name") or "").strip()
+                if runner is None or not target:
+                    self._json(400, {"error": "id or name is required"})
+                    return
+                self._json(200, {"ok": True, "deleted": runner.routine_store.delete(target)})
+                return
+            if path == "/api/routines/update":
+                runner = getattr(overlay, "runner", None)
+                target = str(body.get("id") or body.get("name") or "").strip()
+                if runner is None or not target:
+                    self._json(400, {"error": "id or name is required"})
+                    return
+                if "new_name" in body:
+                    ok = runner.routine_store.rename(target, str(body["new_name"]))
+                    self._json(200, {"ok": ok})
+                    return
+                if "paused" in body:
+                    ok = runner.routine_store.set_paused(target, bool(body["paused"]))
+                    self._json(200, {"ok": ok})
+                    return
+                updated = runner.routine_store.edit(
+                    target,
+                    steps=body.get("steps"),
+                    description=body.get("description"),
+                    trigger_phrase=body.get("trigger_phrase"),
+                )
+                self._json(200, {"ok": updated is not None, "routine": updated})
                 return
             if path == "/api/reminders":
                 from ..reminders import parse_reminder

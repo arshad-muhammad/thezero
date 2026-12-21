@@ -140,3 +140,111 @@ def is_stop(text: str) -> bool:
     # "stop, stop" / "arrête arrête"
     parts = s.split()
     return len(parts) in (2, 3) and len(set(parts)) == 1 and parts[0] in _STOP_WORDS
+
+
+# Common STT hallucinations on silence/noise/fans and stray ambient filler words.
+_HALLUCINATION_PHRASES = frozenset(
+    {
+        "thanks for watching",
+        "thank you for watching",
+        "thanks for listening",
+        "thank you for listening",
+        "please subscribe",
+        "like and subscribe",
+        "subscribe",
+        "see you next time",
+        "see you in the next video",
+        "subtitles by the amara org community",
+        "amara org",
+        "transcribed by",
+        "subtitles by",
+        "closed captioning",
+        "copyright",
+        "you",
+        "me",
+        "it",
+        "a",
+        "i",
+        "the",
+        "um",
+        "uh",
+        "erm",
+        "er",
+        "ah",
+        "oh",
+        "eh",
+        "hm",
+        "hmm",
+        "hmmm",
+        "mhm",
+        "mm",
+        "mmm",
+        "uh huh",
+        "oof",
+        "shh",
+        "whoa",
+        "huh",
+        "yeah",
+        "yep",
+        "yup",
+        "nope",
+        "yes",
+        "no",
+        "ok",
+        "okay",
+        "alright",
+        "right",
+        "sure",
+        "cool",
+        "nice",
+        "fine",
+        "good",
+        "great",
+        "thanks",
+        "thank you",
+        "sorry",
+        "hello",
+        "hi",
+        "hey",
+        "yo",
+        "bye",
+        "goodbye",
+        "what",
+        "music",
+        "applause",
+        "laughter",
+        "sigh",
+        "cough",
+        "silence",
+        "blank audio",
+    }
+)
+_HALLUCINATION_SUBSTR = (
+    "thanks for watching",
+    "thank you for watching",
+    "like and subscribe",
+    "subtitles by ",
+    "transcribed by ",
+    "amara.org",
+)
+_FILLER_TOKENS = frozenset({"um", "uh", "erm", "er", "ah", "oh", "eh", "hm", "hmm", "mhm", "mm", "mmm", "shh"})
+
+
+def is_hallucination_or_filler(text: str) -> bool:
+    """True when a transcript is silence hallucination, noise tag, or lone filler/chatter."""
+    cleaned = clean_transcript(text)
+    if not cleaned:
+        return True
+    s = _norm(cleaned)
+    if len(s) <= 1:
+        return True
+    if s in _HALLUCINATION_PHRASES:
+        return True
+    low = cleaned.lower()
+    if any(sub in low for sub in _HALLUCINATION_SUBSTR):
+        return True
+    parts = s.split()
+    # Repeated filler sounds like "uh um hmm" or "hmm hmm"
+    if all(p in _FILLER_TOKENS for p in parts):
+        return True
+    return False

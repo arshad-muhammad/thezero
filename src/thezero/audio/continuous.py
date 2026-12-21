@@ -35,8 +35,15 @@ class ConversationVAD:
     """Energy + optional neural/acoustic VAD wrapper with adaptive pause extension and playback ducking."""
 
     rate: int = 16000
-    base_hangover_ms: int = 420
-    extended_hangover_ms: int = 1100
+    margin_db: float = 16.0
+    min_db: float = -39.0
+    start_ms: int = 180
+    min_speech_ms: int = 260
+    base_hangover_ms: int = 850
+    extended_hangover_ms: int = 1800
+    noise_escape_ms: int = 1200
+    noise_escape_db: float = 14.0
+    noise_db: float = -50.0
     acoustic_filter: bool = True
     playback_active: Callable[[], bool] | None = None
     playback_duck_db: float = 10.0
@@ -47,7 +54,14 @@ class ConversationVAD:
     def __post_init__(self) -> None:
         self.vad = EnergyVAD(
             rate=self.rate,
+            margin_db=self.margin_db,
+            min_db=self.min_db,
+            start_ms=self.start_ms,
+            min_speech_ms=self.min_speech_ms,
             hangover_ms=self.base_hangover_ms,
+            noise_escape_ms=self.noise_escape_ms,
+            noise_escape_db=self.noise_escape_db,
+            noise_db=self.noise_db,
             acoustic_filter=self.acoustic_filter,
             playback_active=self.playback_active,
             playback_duck_db=self.playback_duck_db,
@@ -508,6 +522,10 @@ class ContinuousVoiceController:
                 return
             if intent.kind == "resume":
                 self.activate("Resumed · listening")
+                return
+            if intent.kind == "ignore":
+                if self.mode == "active":
+                    self._emit_state("listening", "Ignored noise · listening...")
                 return
             if intent.kind == "wake":
                 self._emit_state("wake_detected", "Yes? Listening...")

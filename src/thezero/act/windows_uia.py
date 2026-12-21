@@ -26,6 +26,11 @@ _UIA_INVOKE_PATTERN_ID = 10000
 _UIA_VALUE_PATTERN_ID = 10002
 _UIA_EXPAND_COLLAPSE_PATTERN_ID = 10005
 _UIA_SELECTION_ITEM_PATTERN_ID = 10010
+_UIA_TOGGLE_PATTERN_ID = 10015
+_UIA_SCROLL_ITEM_PATTERN_ID = 10017
+
+_TOGGLE_STATES = {0: "off", 1: "on", 2: "indeterminate"}
+_EXPAND_STATES = {0: "collapsed", 1: "expanded", 2: "partial", 3: "leaf"}
 
 # Map UIA ControlType IDs to canonical AX-style roles understood by SafetyGate / ElementTable.
 _UIA_ROLES: dict[int, str] = {
@@ -207,6 +212,7 @@ class _UIA:
         role = _UIA_ROLES.get(int(ct.value), "AXElement")
 
         val_text = ""
+        read_only: bool | None = None
         if role in {"AXTextField", "AXComboBox", "AXDocument"}:
             vp = ctypes.c_void_p()
             if get_pat(el, _UIA_VALUE_PATTERN_ID, ctypes.byref(vp)) == 0 and vp.value:
@@ -214,10 +220,44 @@ class _UIA:
                     vvt = _vtable(vp)
                     get_val = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p))(vvt[4])
                     val_text = self._bstr(get_val, vp).strip()[:160]
+                    get_ro = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(wintypes.BOOL))(vvt[5])
+                    ro = wintypes.BOOL(False)
+                    if get_ro(vp, ctypes.byref(ro)) == 0:
+                        read_only = bool(ro.value)
                 except Exception:
                     pass
                 finally:
                     self.release(vp)
+
+        toggle_state: str | None = None
+        if role in {"AXCheckBox", "AXButton", "AXMenuItem"}:
+            tp = ctypes.c_void_p()
+            if get_pat(el, _UIA_TOGGLE_PATTERN_ID, ctypes.byref(tp)) == 0 and tp.value:
+                try:
+                    tvt = _vtable(tp)
+                    get_ts = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(ctypes.c_int))(tvt[4])
+                    ts = ctypes.c_int(0)
+                    if get_ts(tp, ctypes.byref(ts)) == 0:
+                        toggle_state = _TOGGLE_STATES.get(int(ts.value), "unknown")
+                except Exception:
+                    pass
+                finally:
+                    self.release(tp)
+
+        expand_state: str | None = None
+        if role in {"AXComboBox", "AXMenuItem", "AXButton", "AXOutlineRow", "AXListItem"}:
+            ep = ctypes.c_void_p()
+            if get_pat(el, _UIA_EXPAND_COLLAPSE_PATTERN_ID, ctypes.byref(ep)) == 0 and ep.value:
+                try:
+                    evt_p = _vtable(ep)
+                    get_es = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(ctypes.c_int))(evt_p[5])
+                    es = ctypes.c_int(0)
+                    if get_es(ep, ctypes.byref(es)) == 0:
+                        expand_state = _EXPAND_STATES.get(int(es.value), "unknown")
+                except Exception:
+                    pass
+                finally:
+                    self.release(ep)
 
         selected: bool | None = None
         if role in {"AXOutlineRow", "AXListItem", "AXTab", "AXRadioButton"}:
@@ -249,56 +289,151 @@ class _UIA:
         }
         if val_text:
             out["value"] = val_text
+        if read_only is not None:
+            out["read_only"] = read_only
         if selected is not None:
             out["selected"] = selected
+        if toggle_state is not None:
+            out["toggle_state"] = toggle_state
+        if expand_state is not None:
+            out["expand_state"] = expand_state
         return out
 
-    def try_activate(self, el: ctypes.c_void_p, *, focus_only: bool = False) -> tuple[bool, str]:
-        """Try UIA SetFocus / SelectionItemPattern.Select / InvokePattern.Invoke on `el`."""
+    def try_pattern_action(
+        self,
+        el: ctypes.c_void_p,
+        action: str = "auto",
+        *,
+        value: str | None = None,
+    ) -> tuple[bool, str]:
+        """Execute a semantic UIA pattern action (`auto|invoke|select|toggle|expand|collapse|scroll_into_view|focus|set_value`)."""
         evt = _vtable(el)
-        if focus_only:
+        act = (action or "auto").strip().lower()
+        if act == "focus":
             set_focus = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p)(evt[3])
             return set_focus(el) == 0, "uia_focus"
         get_pat = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p))(
             evt[16]
         )
-        # 1. SelectionItemPattern.Select() (TreeView / sidebar / tab items)
-        sp = ctypes.c_void_p()
-        if get_pat(el, _UIA_SELECTION_ITEM_PATTERN_ID, ctypes.byref(sp)) == 0 and sp.value:
-            try:
-                svt = _vtable(sp)
-                select_fn = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p)(svt[3])
-                if select_fn(sp) == 0:
-                    return True, "uia_select"
-            except Exception:
-                pass
-            finally:
-                self.release(sp)
-        # 2. InvokePattern.Invoke() (Buttons / links / menu items / profile cards)
-        ip = ctypes.c_void_p()
-        if get_pat(el, _UIA_INVOKE_PATTERN_ID, ctypes.byref(ip)) == 0 and ip.value:
-            try:
-                ivt = _vtable(ip)
-                invoke_fn = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p)(ivt[3])
-                if invoke_fn(ip) == 0:
-                    return True, "uia_invoke"
-            except Exception:
-                pass
-            finally:
-                self.release(ip)
-        # 3. ExpandCollapsePattern.Expand() if applicable
-        ep = ctypes.c_void_p()
-        if get_pat(el, _UIA_EXPAND_COLLAPSE_PATTERN_ID, ctypes.byref(ep)) == 0 and ep.value:
-            try:
-                evp = _vtable(ep)
-                expand_fn = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p)(evp[3])
-                if expand_fn(ep) == 0:
-                    return True, "uia_expand"
-            except Exception:
-                pass
-            finally:
-                self.release(ep)
+
+        def _scroll_into_view() -> bool:
+            sip = ctypes.c_void_p()
+            if get_pat(el, _UIA_SCROLL_ITEM_PATTERN_ID, ctypes.byref(sip)) == 0 and sip.value:
+                try:
+                    svt = _vtable(sip)
+                    fn = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p)(svt[3])
+                    return fn(sip) == 0
+                except Exception:
+                    return False
+                finally:
+                    self.release(sip)
+            return False
+
+        def _do_select() -> bool:
+            sp = ctypes.c_void_p()
+            if get_pat(el, _UIA_SELECTION_ITEM_PATTERN_ID, ctypes.byref(sp)) == 0 and sp.value:
+                try:
+                    svt = _vtable(sp)
+                    return ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p)(svt[3])(sp) == 0
+                except Exception:
+                    return False
+                finally:
+                    self.release(sp)
+            return False
+
+        def _do_invoke() -> bool:
+            ip = ctypes.c_void_p()
+            if get_pat(el, _UIA_INVOKE_PATTERN_ID, ctypes.byref(ip)) == 0 and ip.value:
+                try:
+                    ivt = _vtable(ip)
+                    return ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p)(ivt[3])(ip) == 0
+                except Exception:
+                    return False
+                finally:
+                    self.release(ip)
+            return False
+
+        def _do_toggle() -> bool:
+            tp = ctypes.c_void_p()
+            if get_pat(el, _UIA_TOGGLE_PATTERN_ID, ctypes.byref(tp)) == 0 and tp.value:
+                try:
+                    tvt = _vtable(tp)
+                    return ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p)(tvt[3])(tp) == 0
+                except Exception:
+                    return False
+                finally:
+                    self.release(tp)
+            return False
+
+        def _do_expand(collapse: bool = False) -> bool:
+            ep = ctypes.c_void_p()
+            if get_pat(el, _UIA_EXPAND_COLLAPSE_PATTERN_ID, ctypes.byref(ep)) == 0 and ep.value:
+                try:
+                    evp = _vtable(ep)
+                    idx = 4 if collapse else 3
+                    return ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p)(evp[idx])(ep) == 0
+                except Exception:
+                    return False
+                finally:
+                    self.release(ep)
+            return False
+
+        def _do_set_value(text: str) -> bool:
+            vp = ctypes.c_void_p()
+            if get_pat(el, _UIA_VALUE_PATTERN_ID, ctypes.byref(vp)) == 0 and vp.value:
+                bstr = None
+                try:
+                    vvt = _vtable(vp)
+                    get_ro = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(wintypes.BOOL))(vvt[5])
+                    ro = wintypes.BOOL(False)
+                    if get_ro(vp, ctypes.byref(ro)) == 0 and ro.value:
+                        return False
+                    self._oleaut32.SysAllocString.argtypes = [ctypes.c_wchar_p]
+                    self._oleaut32.SysAllocString.restype = ctypes.c_void_p
+                    bstr = ctypes.c_void_p(self._oleaut32.SysAllocString(text))
+                    if not bstr.value:
+                        return False
+                    set_fn = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p)(vvt[3])
+                    return set_fn(vp, bstr) == 0
+                except Exception:
+                    return False
+                finally:
+                    if bstr is not None and bstr.value:
+                        self._oleaut32.SysFreeString(bstr)
+                    self.release(vp)
+            return False
+
+        if act == "scroll_into_view":
+            return (_scroll_into_view(), "uia_scroll_into_view")
+        if act == "set_value":
+            if value is None:
+                return False, "missing_value"
+            return (True, "uia_set_value") if _do_set_value(value) else (False, "no_value_pattern")
+        if act == "select":
+            return (True, "uia_select") if _do_select() else (False, "no_select_pattern")
+        if act == "invoke":
+            return (True, "uia_invoke") if _do_invoke() else (False, "no_invoke_pattern")
+        if act == "toggle":
+            return (True, "uia_toggle") if _do_toggle() else (False, "no_toggle_pattern")
+        if act == "expand":
+            return (True, "uia_expand") if _do_expand(False) else (False, "no_expand_pattern")
+        if act == "collapse":
+            return (True, "uia_collapse") if _do_expand(True) else (False, "no_collapse_pattern")
+
+        # Default "auto": Select -> Toggle -> Invoke -> Expand
+        if _do_select():
+            return True, "uia_select"
+        if _do_invoke():
+            return True, "uia_invoke"
+        if _do_toggle():
+            return True, "uia_toggle"
+        if _do_expand(False):
+            return True, "uia_expand"
         return False, "no_pattern"
+
+    def try_activate(self, el: ctypes.c_void_p, *, focus_only: bool = False) -> tuple[bool, str]:
+        """Try UIA SetFocus / SelectionItemPattern.Select / InvokePattern.Invoke / Toggle / Expand on `el`."""
+        return self.try_pattern_action(el, "focus" if focus_only else "auto")
 
     def close(self) -> None:
         self.release(self._walker)
@@ -449,6 +584,12 @@ def foreground_elements(
                         row["value"] = val
                     if "selected" in props:
                         row["selected"] = bool(props["selected"])
+                    if "toggle_state" in props:
+                        row["toggle_state"] = props["toggle_state"]
+                    if "expand_state" in props:
+                        row["expand_state"] = props["expand_state"]
+                    if "read_only" in props:
+                        row["read_only"] = bool(props["read_only"])
                     if cur_layer:
                         row["layer"] = cur_layer
                     out.append(row)
@@ -595,11 +736,15 @@ def invoke_uia_element(
     roles: set[str] | None = None,
     prefer_left_pane: bool = False,
     focus_only: bool = False,
+    action: str | None = None,
+    value: str | None = None,
+    expected_rect: tuple[int, int, int, int] | None = None,
+    rect_tolerance: int = 40,
     max_nodes: int = 1200,
     max_depth: int = 16,
     time_budget_s: float = 0.35,
 ) -> dict[str, Any] | None:
-    """Find a matching enabled UIA control inside `hwnd` and invoke/select/focus it semantically."""
+    """Find a matching enabled UIA control inside `hwnd`, validate freshness, and invoke/select/toggle/set_value."""
     if sys.platform != "win32" or not hwnd:
         return None
     ensure_dpi_aware()
@@ -607,6 +752,7 @@ def invoke_uia_element(
     want_id = auto_id.strip().lower()
     if not want_title and not want_id:
         return None
+    use_action = action or ("focus" if focus_only else "auto")
     try:
         uia = _UIA()
     except Exception:
@@ -649,10 +795,16 @@ def invoke_uia_element(
                     if score > 0:
                         if role in _INTERACTIVE_ROLES:
                             score += 0.4
-                        if role in {"AXOutlineRow", "AXListItem", "AXButton", "AXMenuItem", "AXTab"}:
+                        if role in {"AXOutlineRow", "AXListItem", "AXButton", "AXMenuItem", "AXTab", "AXCheckBox", "AXRadioButton", "AXComboBox"}:
                             score += 0.25
                         if prefer_left_pane and float(props.get("x", 0.0)) < win_x + win_w * 0.32:
                             score += 0.45
+                        if expected_rect is not None:
+                            ex, ey, ew, eh = expected_rect
+                            dx = abs(float(props.get("x", 0.0)) - ex)
+                            dy = abs(float(props.get("y", 0.0)) - ey)
+                            if dx <= rect_tolerance and dy <= rect_tolerance:
+                                score += 0.6
                         if score > best_score:
                             if best_el is not None:
                                 uia.release(best_el)
@@ -683,19 +835,58 @@ def invoke_uia_element(
 
         if best_el is None or best_props is None:
             return None
-        ok, method = uia.try_activate(best_el, focus_only=focus_only)
-        uia.release(best_el)
-        return {
-            "invoked": ok,
-            "method": method if ok else "uia_rect",
-            "title": best_props.get("title", ""),
-            "role": best_props.get("role", ""),
-            "id": best_props.get("id", ""),
-            "x": float(best_props.get("x", 0.0)),
-            "y": float(best_props.get("y", 0.0)),
-            "w": float(best_props.get("w", 0.0)),
-            "h": float(best_props.get("h", 0.0)),
+        stale = False
+        if expected_rect is not None:
+            ex, ey, _ew, _eh = expected_rect
+            if (
+                abs(float(best_props.get("x", 0.0)) - ex) > rect_tolerance
+                or abs(float(best_props.get("y", 0.0)) - ey) > rect_tolerance
+            ):
+                stale = True
+        if stale:
+            uia.release(best_el)
+            return {
+                "invoked": False,
+                "stale": True,
+                "method": "stale_rect",
+                "title": best_props.get("title", ""),
+                "role": best_props.get("role", ""),
+                "id": best_props.get("id", ""),
+                "x": float(best_props.get("x", 0.0)),
+                "y": float(best_props.get("y", 0.0)),
+                "w": float(best_props.get("w", 0.0)),
+                "h": float(best_props.get("h", 0.0)),
+            }
+
+        before_state = {
+            k: best_props[k]
+            for k in ("value", "selected", "toggle_state", "expand_state", "focused")
+            if k in best_props
         }
+        if use_action == "rect_only":
+            ok, method = False, "uia_rect"
+        else:
+            ok, method = uia.try_pattern_action(best_el, use_action, value=value)
+        after_props = uia.read_props(best_el) if ok else best_props
+        uia.release(best_el)
+        out: dict[str, Any] = {
+            "invoked": ok,
+            "stale": False,
+            "method": method if ok else "uia_rect",
+            "title": after_props.get("title", best_props.get("title", "")),
+            "role": after_props.get("role", best_props.get("role", "")),
+            "id": after_props.get("id", best_props.get("id", "")),
+            "enabled": bool(after_props.get("enabled", True)),
+            "x": float(after_props.get("x", best_props.get("x", 0.0))),
+            "y": float(after_props.get("y", best_props.get("y", 0.0))),
+            "w": float(after_props.get("w", best_props.get("w", 0.0))),
+            "h": float(after_props.get("h", best_props.get("h", 0.0))),
+            "before_state": before_state,
+        }
+        for k in ("value", "selected", "toggle_state", "expand_state", "focused", "read_only"):
+            if k in after_props:
+                out[k] = after_props[k]
+        return out
     except Exception:
         if best_el is not None:
             uia.release(best_el)

@@ -4,22 +4,53 @@ from __future__ import annotations
 
 import math
 import queue
+import re
 import struct
 import subprocess
 import sys
 import threading
 import time
-from typing import Callable
+from typing import Callable, Iterable
 
 _SVS_FLAGS_ASYNC = 1
 _SVS_FPURGE_BEFORE_SPEAK = 2
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
+
+
+def split_sentences(text: str, *, max_chars: int = 240) -> list[str]:
+    """Split a reply into natural sentence chunks for low-latency streaming playback."""
+    clean = " ".join((text or "").split())
+    if not clean:
+        return []
+    parts = [p.strip() for p in _SENTENCE_SPLIT_RE.split(clean) if p.strip()]
+    out: list[str] = []
+    for p in parts:
+        if len(p) <= max_chars:
+            out.append(p)
+        else:
+            words = p.split()
+            buf: list[str] = []
+            blen = 0
+            for w in words:
+                if buf and blen + len(w) + 1 > max_chars:
+                    out.append(" ".join(buf))
+                    buf = [w]
+                    blen = len(w)
+                else:
+                    buf.append(w)
+                    blen += len(w) + 1
+            if buf:
+                out.append(" ".join(buf))
+    return out
 
 
 class InterruptibleSpeaker:
     """Speaks replies asynchronously via in-process SAPI (fallback: PowerShell) and cancels immediately on barge-in."""
 
-    def __init__(self, *, enabled: bool = False) -> None:
+    def __init__(self, *, enabled: bool = False, rate: int = 1, voice_name: str = "") -> None:
         self.enabled = enabled
+        self._rate = max(-10, min(10, int(rate)))
+        self._voice_name = voice_name.strip()
         self._lock = threading.Lock()
         self._proc: subprocess.Popen[str] | None = None
         self._speaking = False
@@ -29,6 +60,91 @@ class InterruptibleSpeaker:
         self._com_voice = None
         self._com_ready = threading.Event()
         self._com_available = False
+
+    def set_rate(self, rate: int) -> None:
+        self._rate = max(-10, min(10, int(rate)))
+        if self._com_voice is not None:
+            try:
+                self._com_voice.Rate = self._rate
+            except Exception:
+                pass
+
+    def list_voices(self) -> list[str]:
+        """List locally installed SAPI voices (Windows only; empty otherwise)."""
+        if not self._ensure_worker() or self._com_voice is None:
+            return []
+        try:
+            tokens = self._com_voice.GetVoices()
+            return [str(tokens.Item(i).GetDescription()) for i in range(int(tokens.Count))]
+        except Exception:
+            return []
+
+    def set_voice(self, name: str) -> bool:
+        """Select a locally installed SAPI voice by substring match."""
+        target = (name or "").strip().lower()
+        if not target:
+            self._voice_name = ""
+            return True
+        if not self._ensure_worker() or self._com_voice is None:
+            return False
+        try:
+            tokens = self._com_voice.GetVoices()
+            for i in range(int(tokens.Count)):
+                tok = tokens.Item(i)
+                desc = str(tok.GetDescription())
+                if target in desc.lower():
+                    self._com_voice.Voice = tok
+                    self._voice_name = desc
+                    return True
+        except Exception:
+            pass
+        return False
+
+    def speak_sentences(
+        self,
+        text_or_chunks: str | Iterable[str],
+        *,
+        on_first_audio: Callable[[], None] | None = None,
+        on_done: Callable[[], None] | None = None,
+    ) -> int:
+        """Stream sentences sequentially, stopping immediately if `stop()` bumps generation."""
+        chunks = split_sentences(text_or_chunks) if isinstance(text_or_chunks, str) else [c.strip() for c in text_or_chunks if c and c.strip()]
+        if not self.enabled or not chunks or sys.platform != "win32":
+            if on_done is not None:
+                on_done()
+            return 0
+        self.stop()
+        with self._lock:
+            self._gen += 1
+            gen = self._gen
+            self._speaking = True
+        first_fired = False
+
+        def _pump(idx: int) -> None:
+            nonlocal first_fired
+            if self._gen != gen:
+                return
+            if idx >= len(chunks):
+                with self._lock:
+                    if self._gen == gen:
+                        self._speaking = False
+                if on_done is not None:
+                    on_done()
+                return
+            if not first_fired and on_first_audio is not None:
+                first_fired = True
+                try:
+                    on_first_audio()
+                except Exception:
+                    pass
+            chunk = chunks[idx]
+            if self._ensure_worker():
+                self._cmd_q.put(("speak", chunk[:600], gen, lambda: _pump(idx + 1)))
+            else:
+                self._speak_powershell(chunk, gen, lambda: _pump(idx + 1))
+
+        _pump(0)
+        return len(chunks)
 
     @property
     def is_speaking(self) -> bool:
@@ -59,9 +175,19 @@ class InterruptibleSpeaker:
             pythoncom = _pythoncom
             pythoncom.CoInitialize()
             voice = win32com.client.Dispatch("SAPI.SpVoice")
-            voice.Rate = 1
+            voice.Rate = self._rate
             self._com_voice = voice
             self._com_available = True
+            if self._voice_name:
+                try:
+                    tokens = voice.GetVoices()
+                    for i in range(int(tokens.Count)):
+                        tok = tokens.Item(i)
+                        if self._voice_name.lower() in str(tok.GetDescription()).lower():
+                            voice.Voice = tok
+                            break
+                except Exception:
+                    pass
         except Exception:
             self._com_available = False
         finally:

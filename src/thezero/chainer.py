@@ -465,6 +465,24 @@ def _extract_calc_expr(text: str) -> str | None:
     return expr
 
 
+def _spawn_window_glide(hwnd: int = 0, *, before_hwnd: int | None = None) -> None:
+    """Kick off a cosmetic cursor glide without blocking fast-path voice replies."""
+    if sys.platform != "win32" or not windows_layout.visible_cursor_enabled():
+        return
+    import threading
+
+    def _run() -> None:
+        try:
+            if before_hwnd is not None:
+                windows_layout.glide_to_new_window(before_hwnd, 0.8)
+            else:
+                windows_layout.glide_to_window(int(hwnd or 0))
+        except Exception:
+            pass
+
+    threading.Thread(target=_run, name="thezero-glide", daemon=True).start()
+
+
 async def _open_web(
     urls: list[str],
     *,
@@ -485,11 +503,15 @@ async def _open_web(
         if hwnd:
             ok = await asyncio.to_thread(windows_layout.navigate, hwnd, urls[0])
             if ok:
+                _spawn_window_glide(hwnd)
                 return True, "", [hwnd]
     out = await asyncio.to_thread(windows_layout.open_tiled, len(urls), urls, "", 12.0, reuse)
     if out.get("status") == "failed":
         return False, str(out.get("error") or "Could not open websites."), []
-    return True, "", list(out.get("hwnds") or [])
+    hwnds = list(out.get("hwnds") or [])
+    if hwnds:
+        _spawn_window_glide(int(hwnds[-1]))
+    return True, "", hwnds
 
 
 async def _handle_media(text: str) -> str | None:
@@ -535,6 +557,10 @@ async def _handle_calc(text: str) -> str | None:
     value = app_launch.eval_expr(expr)
     if not ok:
         return "I opened Calculator, but Windows did not let me type into it."
+    if sys.platform == "win32" and windows_layout.visible_cursor_enabled():
+        hwnd = await asyncio.to_thread(windows_layout.find_window_exact, "Calculator")
+        if hwnd:
+            await asyncio.to_thread(windows_layout.glide_to_window, hwnd)
     return f"{value}. It's on the calculator." if value else "Typed it into the calculator."
 
 
@@ -609,12 +635,269 @@ async def _handle_type_into(text: str) -> str | None:
     return msg if ok else None
 
 
+_UNDO = re.compile(
+    r"^(?:please\s+)?(?:undo(?:\s+(?:that|it|last\s+action|my\s+last\s+action))?|revert(?:\s+that)?|restore\s+(?:that\s+)?(?:window|tab))[.!]*$",
+    re.I,
+)
+
+
+_WIN_MIN_ALL = re.compile(
+    r"^(?:please\s+)?(?:minimi[sz]e|minize|hide|clear)\s+(?:all(?:\s+(?:the\s+|my\s+)?windows)?|everything|desktop)$|^show\s+(?:the\s+|my\s+)?desktop$",
+    re.I,
+)
+_WIN_RESTORE_ALL = re.compile(
+    r"^(?:please\s+)?(?:restore|unminimi[sz]e|show|bring\s+back)\s+(?:all(?:\s+(?:the\s+|my\s+)?windows)?|everything)$",
+    re.I,
+)
+_WIN_OP = re.compile(
+    r"^(?:please\s+)?(?P<op>minimi[sz]e|minize|maximi[sz]e|maxize|restore|unminimi[sz]e|close|quit|exit|switch\s+to|focus|bring\s+to\s+front)\s+(?:the\s+|my\s+)?(?P<target>.+?)(?:\s+(?:window|app|application))?[.!?]*$",
+    re.I,
+)
+_WIN_CURRENT = re.compile(
+    r"^(?:please\s+)?(?P<op>minimi[sz]e|minize|maximi[sz]e|maxize|restore|unminimi[sz]e|close)(?:\s+(?:this|the|current|active)(?:\s+window)?)?[.!?]*$",
+    re.I,
+)
+_SYS_ACTIONS: tuple[tuple[str, str, str], ...] = (
+    (r"(?:mute|unmute)(?:\s+(?:the\s+|my\s+)?(?:sound|audio|volume|pc|computer|speakers?))?", "Toggled mute", "mute"),
+    (r"(?:turn\s+up(?:\s+the)?\s+volume|volume\s+up|increase(?:\s+the)?\s+volume|raise(?:\s+the)?\s+volume|louder)", "Volume up", "vol_up"),
+    (r"(?:turn\s+down(?:\s+the)?\s+volume|volume\s+down|decrease(?:\s+the)?\s+volume|lower(?:\s+the)?\s+volume|quieter)", "Volume down", "vol_down"),
+    (r"(?:take\s+(?:a\s+)?)?(?:screenshot|screen\s*shot|screnshot|snip|capture\s+screen)", "Opened Snipping Tool", "screenshot"),
+    (r"lock\s+(?:the\s+|my\s+)?(?:screen|pc|computer|laptop|windows)", "Locked screen", "lock"),
+    (r"(?:open\s+)?task\s*manager", "Opened Task Manager", "taskmgr"),
+    (r"(?:open\s+)?(?:windows\s+)?settings", "Opened Windows Settings", "settings"),
+    (r"(?:open\s+)?emoji(?:\s+picker)?", "Opened emoji picker", "emoji"),
+    (r"(?:open\s+)?clipboard\s+history", "Opened clipboard history", "clipboard_history"),
+    (r"(?:new|create)\s+(?:virtual\s+)?desktop", "Created new desktop", "desktop_new"),
+    (r"(?:next|switch)\s+(?:virtual\s+)?desktop", "Next desktop", "desktop_next"),
+    (r"(?:previous|prev)\s+(?:virtual\s+)?desktop", "Previous desktop", "desktop_prev"),
+    (r"(?:next\s+window|switch\s+window|alt\s*tab)", "Switched window", "alt_tab"),
+    (r"(?:scroll\s+down|go\s+down)(?:\s+a\s+(?:bit|lot|little))?", "Scrolled down", "scroll_down"),
+    (r"(?:scroll\s+up|go\s+up)(?:\s+a\s+(?:bit|lot|little))?", "Scrolled up", "scroll_up"),
+    (r"(?:scroll\s+to\s+(?:the\s+)?top|go\s+to\s+(?:the\s+)?top|top\s+of\s+(?:the\s+)?page)", "Scrolled to top", "home"),
+    (r"(?:scroll\s+to\s+(?:the\s+)?bottom|go\s+to\s+(?:the\s+)?bottom|bottom\s+of\s+(?:the\s+)?page)", "Scrolled to bottom", "end"),
+    (r"page\s+down", "Page down", "pgdn"),
+    (r"page\s+up", "Page up", "pgup"),
+    (r"(?:reload|refresh)(?:\s+(?:the|this)\s+page)?", "Reloaded page", "reload"),
+    (r"(?:actually\s*,?\s*)?go\s+back|navigate\s+back|previous\s+page", "Went back", "back"),
+    (r"go\s+forward|navigate\s+forward|next\s+page", "Went forward", "forward"),
+    (r"zoom\s+in(?:\s+on\s+(?:the\s+|this\s+)?page)?", "Zoomed in", "zoom_in"),
+    (r"zoom\s+out(?:\s+on\s+(?:the\s+|this\s+)?page)?", "Zoomed out", "zoom_out"),
+    (r"reset\s+zoom|normal\s+zoom", "Reset zoom", "zoom_reset"),
+    (r"select\s+all", "Selected all", "select_all"),
+    (r"copy(?:\s+(?:that|this|it|selection))?", "Copied", "copy"),
+    (r"paste(?:\s+(?:that|this|it|here))?", "Pasted", "paste"),
+    (r"cut(?:\s+(?:that|this|it|selection))?", "Cut", "cut"),
+    (r"save(?:\s+(?:this|the\s+file|it))?", "Saved", "save"),
+    (r"find\s+on\s+page|open\s+find", "Opened Find", "find"),
+    (r"close\s+(?:this|that|the|current)?\s*tab", "Closed tab", "close_tab"),
+    (r"reopen\s+(?:closed\s+|last\s+)?tab", "Reopened tab", "reopen_tab"),
+)
+_TIME_RE = re.compile(r"^(?:what(?:'s|\s+is)\s+the\s+time|tell\s+me\s+the\s+time|current\s+time|time\s+now)[?.!]*$", re.I)
+_DATE_RE = re.compile(r"^(?:what(?:'s|\s+is)\s+(?:the|today'?s)\s+date|today'?s\s+date|what\s+day\s+is\s+(?:it|today))[?.!]*$", re.I)
+
+
+async def _handle_window_control(text: str, history: Any | None = None) -> str | None:
+    clean = strip_wake(text).strip()
+    if not clean:
+        return None
+    # Do not hijack "close <X> tab" (handled by browser tab awareness).
+    if re.search(r"\btab\b", clean, re.I):
+        return None
+
+    if _WIN_MIN_ALL.match(clean):
+        n = await asyncio.to_thread(windows_layout.minimize_all_windows)
+        return f"Minimized {n} window(s)." if n else "Showing desktop."
+
+    if _WIN_RESTORE_ALL.match(clean):
+        n = await asyncio.to_thread(windows_layout.restore_all_windows)
+        return f"Restored {n} window(s)." if n else "No minimized windows to restore."
+
+    mc = _WIN_CURRENT.match(clean)
+    if mc:
+        op = mc.group("op").lower()
+        hwnd, title = await asyncio.to_thread(windows_layout.target_window)
+        if not hwnd:
+            return "No active window found."
+        if op.startswith(("min",)):
+            prev_rect = await asyncio.to_thread(windows_layout.get_window_rect, hwnd)
+            ok = await asyncio.to_thread(windows_layout.minimize_window, hwnd)
+            if ok and history is not None and prev_rect is not None and hasattr(history, "push_undo"):
+                history.push_undo("move_window", label=title[:30], hwnd=hwnd, rect=prev_rect)
+            return f"Minimized {title[:40]}." if ok else "Couldn't minimize that window."
+        if op.startswith(("max",)):
+            ok = await asyncio.to_thread(windows_layout.maximize_window, hwnd)
+            return f"Maximized {title[:40]}." if ok else "Couldn't maximize that window."
+        if op.startswith(("rest", "unmin")):
+            ok = await asyncio.to_thread(windows_layout.restore_window, hwnd)
+            return f"Restored {title[:40]}." if ok else "Couldn't restore that window."
+        if op == "close":
+            ok = await asyncio.to_thread(windows_layout.close_window, hwnd)
+            return f"Closed {title[:40]}." if ok else "Couldn't close that window."
+
+    m = _WIN_OP.match(clean)
+    if m:
+        op = m.group("op").lower()
+        target = m.group("target").strip()
+        if not target or target.lower() in {"tab", "all", "everything", "windows", "all windows"}:
+            return None
+        hwnd, title = await asyncio.to_thread(windows_layout.find_any_window, target)
+        if not hwnd:
+            return None
+        label = (title or target)[:40]
+        if op.startswith(("min",)):
+            prev_rect = await asyncio.to_thread(windows_layout.get_window_rect, hwnd)
+            ok = await asyncio.to_thread(windows_layout.minimize_window, hwnd)
+            if ok and history is not None and prev_rect is not None and hasattr(history, "push_undo"):
+                history.push_undo("move_window", label=label, hwnd=hwnd, rect=prev_rect)
+            return f"Minimized {label}." if ok else f"Couldn't minimize {target}."
+        if op.startswith(("max",)):
+            ok = await asyncio.to_thread(windows_layout.maximize_window, hwnd)
+            return f"Maximized {label}." if ok else f"Couldn't maximize {target}."
+        if op.startswith(("rest", "unmin")):
+            ok = await asyncio.to_thread(windows_layout.restore_window, hwnd)
+            return f"Restored {label}." if ok else f"Couldn't restore {target}."
+        if op in {"close", "quit", "exit"}:
+            ok = await asyncio.to_thread(windows_layout.close_window, hwnd)
+            return f"Closed {label}." if ok else f"Couldn't close {target}."
+        if op.startswith(("switch", "focus", "bring")):
+            ok = await asyncio.to_thread(windows_layout.restore_window, hwnd)
+            if ok:
+                _spawn_window_glide(hwnd)
+                return f"Switched to {label}."
+            return f"Couldn't switch to {target}."
+    return None
+
+
+async def _handle_system_actions(text: str, history: Any | None = None) -> str | None:
+    import datetime as dt
+    import os
+
+    clean = strip_wake(text).strip()
+    if _TIME_RE.match(clean):
+        return f"It's {dt.datetime.now().strftime('%I:%M %p').lstrip('0')}."
+    if _DATE_RE.match(clean):
+        return f"Today is {dt.datetime.now().strftime('%A, %B %d, %Y')}."
+
+    norm = _norm_clause(text)
+    if not norm or len(norm) > 50:
+        return None
+    for pat, label, code in _SYS_ACTIONS:
+        if not re.fullmatch(pat, norm):
+            continue
+        if code == "mute":
+            await asyncio.to_thread(windows_layout.send_key, "volume_mute")
+        elif code == "vol_up":
+            for _ in range(4):
+                await asyncio.to_thread(windows_layout.send_key, "volume_up")
+        elif code == "vol_down":
+            for _ in range(4):
+                await asyncio.to_thread(windows_layout.send_key, "volume_down")
+        elif code == "screenshot":
+            await asyncio.to_thread(windows_layout.send_key, "win", "shift", "s")
+        elif code == "lock":
+            await asyncio.to_thread(windows_layout.lock_screen)
+        elif code == "taskmgr":
+            await asyncio.to_thread(windows_layout.send_key, "ctrl", "shift", "esc")
+        elif code == "settings":
+            await asyncio.to_thread(os.startfile, "ms-settings:")
+        elif code == "emoji":
+            await asyncio.to_thread(windows_layout.send_key, "win", "period")
+        elif code == "clipboard_history":
+            await asyncio.to_thread(windows_layout.send_key, "win", "v")
+        elif code == "desktop_new":
+            await asyncio.to_thread(windows_layout.send_key, "win", "ctrl", "d")
+        elif code == "desktop_next":
+            await asyncio.to_thread(windows_layout.send_key, "win", "ctrl", "right")
+        elif code == "desktop_prev":
+            await asyncio.to_thread(windows_layout.send_key, "win", "ctrl", "left")
+        elif code == "alt_tab":
+            await asyncio.to_thread(windows_layout.send_key, "alt", "tab")
+        elif code == "scroll_down":
+            amt = -10 if "lot" in norm else -3 if ("bit" in norm or "little" in norm) else -6
+            await asyncio.to_thread(windows_layout.scroll_wheel, amt)
+        elif code == "scroll_up":
+            amt = 10 if "lot" in norm else 3 if ("bit" in norm or "little" in norm) else 6
+            await asyncio.to_thread(windows_layout.scroll_wheel, amt)
+        elif code == "home":
+            await asyncio.to_thread(windows_layout.send_key, "home")
+        elif code == "end":
+            await asyncio.to_thread(windows_layout.send_key, "end")
+        elif code == "pgdn":
+            await asyncio.to_thread(windows_layout.send_key, "pgdn")
+        elif code == "pgup":
+            await asyncio.to_thread(windows_layout.send_key, "pgup")
+        elif code == "reload":
+            await asyncio.to_thread(windows_layout.send_key, "ctrl", "r")
+        elif code == "back":
+            await asyncio.to_thread(windows_layout.send_key, "alt", "left")
+        elif code == "forward":
+            await asyncio.to_thread(windows_layout.send_key, "alt", "right")
+        elif code == "zoom_in":
+            await asyncio.to_thread(windows_layout.send_key, "ctrl", "plus")
+        elif code == "zoom_out":
+            await asyncio.to_thread(windows_layout.send_key, "ctrl", "minus")
+        elif code == "zoom_reset":
+            await asyncio.to_thread(windows_layout.send_key, "ctrl", "zero")
+        elif code == "select_all":
+            await asyncio.to_thread(windows_layout.send_key, "ctrl", "a")
+        elif code == "copy":
+            await asyncio.to_thread(windows_layout.send_key, "ctrl", "c")
+        elif code == "paste":
+            await asyncio.to_thread(windows_layout.send_key, "ctrl", "v")
+        elif code == "cut":
+            await asyncio.to_thread(windows_layout.send_key, "ctrl", "x")
+        elif code == "save":
+            await asyncio.to_thread(windows_layout.send_key, "ctrl", "s")
+        elif code == "find":
+            await asyncio.to_thread(windows_layout.send_key, "ctrl", "f")
+        elif code == "close_tab":
+            if history is not None and hasattr(history, "push_undo"):
+                history.push_undo("close_tab", label="tab", hwnd=windows_layout.LAST_BROWSER_HWND)
+            await asyncio.to_thread(windows_layout.send_key, "ctrl", "w")
+        elif code == "reopen_tab":
+            await asyncio.to_thread(windows_layout.send_key, "ctrl", "shift", "t")
+        return f"{label}."
+    return None
+
+
+async def _handle_undo(text: str, history: Any | None) -> str | None:
+    if history is None or not hasattr(history, "pop_undo"):
+        return None
+    if not _UNDO.match(strip_wake(text).strip()):
+        return None
+    entry = history.pop_undo()
+    if entry is None:
+        return "Nothing to undo right now."
+    if entry.kind == "move_window" and entry.hwnd and entry.rect is not None:
+        ok = await asyncio.to_thread(windows_layout.restore_window_rect, entry.hwnd, entry.rect)
+        if ok:
+            if sys.platform == "win32" and windows_layout.visible_cursor_enabled():
+                await asyncio.to_thread(windows_layout.glide_to_window, entry.hwnd)
+            return f"Restored {entry.label or 'window'} to its previous position."
+        return "Couldn't restore that window's previous position."
+    if entry.kind == "close_tab":
+        hwnd = entry.hwnd if (entry.hwnd and windows_layout._is_valid_window(entry.hwnd)) else windows_layout.LAST_BROWSER_HWND
+        if hwnd and windows_layout._is_valid_window(hwnd):
+            await asyncio.to_thread(windows_layout.focus_window, hwnd)
+            await asyncio.sleep(0.06)
+        await asyncio.to_thread(windows_layout.send_key, "ctrl", "shift", "t")
+        if hwnd and sys.platform == "win32" and windows_layout.visible_cursor_enabled():
+            await asyncio.to_thread(windows_layout.glide_to_window, hwnd)
+        return f"Reopened closed tab{f': {entry.label}' if entry.label else ''}."
+    if entry.kind == "clipboard_set":
+        ok = await asyncio.to_thread(windows_layout.set_clipboard, entry.previous_text)
+        return "Restored the previous clipboard text." if ok else "Couldn't restore clipboard."
+    return "Couldn't undo that action."
+
+
 async def _handle_open_file(text: str) -> str | None:
     m = _OPEN_FILE.match(_norm_clause(text))
     if not m:
         return None
     out = await asyncio.to_thread(app_launch.open_local_file, m.group(1))
     if out.get("status") == "opened":
+        if sys.platform == "win32" and windows_layout.visible_cursor_enabled():
+            await asyncio.to_thread(windows_layout.glide_to_new_window, 0, 0.8)
         return f"Opened {out.get('name', 'file')}."
     return None
 
@@ -646,7 +929,7 @@ async def _handle_screen_pick(text: str, provider: Any | None, *, live: bool = T
     return await _handle_play_named(words)
 
 
-async def _handle_chain(text: str) -> str | None:
+async def _handle_chain(text: str, history: Any | None = None) -> str | None:
     clauses = split(text)
     if not clauses:
         return None
@@ -773,13 +1056,20 @@ async def _handle_chain(text: str) -> str | None:
         else:
             errors.append("Couldn't type into Calculator")
 
-    # Apply moves/swaps last
+    # Apply moves/swaps last (saving previous rect for undo)
+    last_moved_hwnd = 0
     for mv in moves:
         h = await asyncio.to_thread(windows_layout.find_by_title, mv["name"], 1.5)
+        prev_rect = await asyncio.to_thread(windows_layout.get_window_rect, h) if h else None
         if h and await asyncio.to_thread(windows_layout.move_to, h, mv["region"]):
+            last_moved_hwnd = h
+            if history is not None and prev_rect is not None and hasattr(history, "push_undo"):
+                history.push_undo("move_window", label=_nice(mv["name"]), hwnd=h, rect=prev_rect)
             said.append(f"Moved {_nice(mv['name'])} to the {mv['region']}")
         else:
             errors.append(f"Couldn't find a {mv['name']} window")
+    if last_moved_hwnd and sys.platform == "win32" and windows_layout.visible_cursor_enabled():
+        await asyncio.to_thread(windows_layout.glide_to_window, last_moved_hwnd)
 
     if errors:
         return "; ".join(errors + said) + "."
@@ -863,7 +1153,7 @@ _FORGET = re.compile(
 )
 
 
-async def _handle_browser_tabs(text: str) -> str | None:
+async def _handle_browser_tabs(text: str, history: Any | None = None) -> str | None:
     from .act import browser_tabs
 
     clean = strip_wake(text).strip()
@@ -875,6 +1165,14 @@ async def _handle_browser_tabs(text: str) -> str | None:
         if query.lower() not in {"this", "that", "the", "current"}:
             out = await asyncio.to_thread(browser_tabs.close_tab, query)
             if out.get("ok"):
+                if history is not None and hasattr(history, "push_undo"):
+                    history.push_undo(
+                        "close_tab",
+                        label=str(out.get("title") or query),
+                        hwnd=int(out.get("hwnd") or 0),
+                    )
+                if sys.platform == "win32" and windows_layout.visible_cursor_enabled():
+                    await asyncio.to_thread(windows_layout.glide_to_window, int(out.get("hwnd") or 0))
                 return f"Closed tab: {out.get('title', query)}."
             return str(out.get("error") or f"Could not find a tab matching {query}.")
     m = _SWITCH_TAB.match(clean)
@@ -1024,6 +1322,68 @@ def _learn_parameterized(text: str, shortcut_store: Any | None) -> None:
         shortcut_store.learn(clean, intent="fast_cmd", slots={"cmd": f"play {{q}} on {site}"}, query=what, confidence=0.92)
 
 
+async def _handle_routines(
+    text: str,
+    routine_store: Any | None,
+    *,
+    live: bool = True,
+    recent_names: RecentNames | None = None,
+    memory_store: Any | None = None,
+    reminder_store: Any | None = None,
+    history: Any | None = None,
+    shortcut_store: Any | None = None,
+    on_highlight: Callable[[str, dict[str, Any]], None] | None = None,
+    on_confirm: Callable[[str], bool] | None = None,
+) -> str | None:
+    if routine_store is None:
+        return None
+    from . import routine_store as rt_mod
+
+    clean = strip_wake(text).strip()
+    saved = rt_mod.parse_save_routine(clean)
+    if saved is not None:
+        name, steps = saved
+        out = routine_store.save(name, steps)
+        if out.get("status") == "saved":
+            return f"Saved routine '{out['name']}' with {len(out['steps'])} step(s)."
+        return "Could not save that routine."
+    if rt_mod.is_list_routines(clean):
+        items = routine_store.list_all(limit=12)
+        if not items:
+            return "No saved routines yet."
+        return "Saved routines: " + ", ".join(f"{r['name']} ({len(r['steps'])} steps)" for r in items) + "."
+    del_name = rt_mod.parse_delete_routine(clean)
+    if del_name:
+        n = routine_store.delete(del_name)
+        return f"Deleted routine '{del_name}'." if n else f"No routine named '{del_name}'."
+    run_name = rt_mod.parse_run_routine(clean)
+    if run_name:
+        rt = routine_store.get(run_name)
+        if rt is None:
+            return f"No routine named '{run_name}'."
+        routine_store.record_run(run_name)
+        results: list[str] = []
+        for step in rt["steps"]:
+            res = await try_handle_fast(
+                str(step),
+                live=live,
+                provider=None,
+                recent_names=recent_names,
+                memory_store=memory_store,
+                reminder_store=reminder_store,
+                history=history,
+                shortcut_store=shortcut_store,
+                routine_store=None,
+                on_highlight=on_highlight,
+                on_confirm=on_confirm,
+                allow_screen_click=False,
+            )
+            results.append((res or f"skipped {step}").rstrip("."))
+            await asyncio.sleep(0.25)
+        return f"Ran routine '{rt['name']}': " + "; ".join(results)[:300] + "."
+    return None
+
+
 async def try_handle_fast(
     text: str,
     *,
@@ -1034,7 +1394,11 @@ async def try_handle_fast(
     reminder_store: Any | None = None,
     history: Any | None = None,
     shortcut_store: Any | None = None,
+    routine_store: Any | None = None,
+    on_highlight: Callable[[str, dict[str, Any]], None] | None = None,
+    on_confirm: Callable[[str], bool] | None = None,
     allow_screen_click: bool = True,
+    _allow_semantic: bool = True,
 ) -> str | None:
     """Try fast deterministic/lightweight execution before the full Vision Brain loop.
 
@@ -1044,6 +1408,26 @@ async def try_handle_fast(
     if not raw:
         return None
 
+    # -1. Dictation shield: "type the words open Chrome in Notepad" MUST type literally, NEVER execute!
+    from . import desktop_ops, nl_normalize
+
+    dict_hit = nl_normalize.extract_dictation_target(raw)
+    if dict_hit is not None:
+        literal, target_app = dict_hit
+        if not live:
+            return f"Would type '{literal}'" + (f" in {target_app}." if target_app else ".")
+        if sys.platform == "win32":
+            if target_app:
+                ok, msg = await asyncio.to_thread(app_launch.type_into_app, target_app, literal, full_utterance=raw)
+                return f"Typed '{literal}' in {target_app}." if ok else (msg or f"Could not type into {target_app}.")
+            await asyncio.to_thread(windows_layout.paste_text, literal, True)
+        return f"Typed: {literal}"
+
+    # Normalize fillers, politeness, British/American spellings, ASR slips & colloquial aliases
+    norm_cmd = nl_normalize.normalize_command(raw) or raw
+    if norm_cmd != raw and not re.search(r"[,;]", raw):
+        raw = norm_cmd
+
     # 0. Persistent user memory & reminders work cross-platform and without an API key
     mem_reply = _handle_memory(raw, memory_store)
     if mem_reply is not None:
@@ -1052,22 +1436,66 @@ async def try_handle_fast(
     if rem_reply is not None:
         return rem_reply
 
+    # 0.1 Extended desktop operator (categories A–J: window layout, safe file ops,
+    # browser controls, dictation/edit keys, settings deep-links, battery/storage/memory, timers)
+    ops_reply = await desktop_ops.try_handle_ops(
+        raw,
+        live=live,
+        reminder_store=reminder_store,
+        on_confirm=on_confirm,
+    )
+    if ops_reply is not None:
+        return ops_reply
+
+    # 0.25 Saved multi-step offline routines
+    rt_reply = await _handle_routines(
+        raw,
+        routine_store,
+        live=live,
+        recent_names=recent_names,
+        memory_store=memory_store,
+        reminder_store=reminder_store,
+        history=history,
+        shortcut_store=shortcut_store,
+        on_highlight=on_highlight,
+        on_confirm=on_confirm,
+    )
+    if rt_reply is not None:
+        return rt_reply
+
     if sys.platform != "win32" or not live:
         return None
+
+    # 0.4 Quick undo ("undo that", "revert", "restore window")
+    undo_reply = await _handle_undo(raw, history)
+    if undo_reply is not None:
+        return undo_reply
 
     # 0.5 Context follow-ups ("put that on the left", "search that on youtube instead", "open it again")
     fu_reply = await _handle_followup(raw, history)
     if fu_reply is not None:
         return fu_reply
 
+    # 0.7 Window state controls ("minimize all windows", "minimize Chrome", "maximize", "close Notepad", "switch to VS Code")
+    win_reply = await _handle_window_control(raw, history)
+    if win_reply is not None:
+        return win_reply
+
+    # 0.8 Everyday system/media/navigation/clipboard shortcuts (volume, mute, scroll, screenshot, lock, reload, back, copy/paste, time/date)
+    sys_reply = await _handle_system_actions(raw, history)
+    if sys_reply is not None:
+        return sys_reply
+
     # 1. Tiling intents & follow-ups ("open 4 browsers", "top left YouTube")
     tiled = await tile_intent.try_handle(raw, live=live)
     if tiled is not None:
+        if sys.platform == "win32" and windows_layout.visible_cursor_enabled() and windows_layout.LAST_TILED:
+            await asyncio.to_thread(windows_layout.glide_to_window, int(windows_layout.LAST_TILED[0]))
         return tiled
 
     # 2. Pure single-command helpers (tabs, global media, video keys, calc, YouTube, typing, files)
     for fn in (
-        lambda: _handle_browser_tabs(raw),
+        lambda: _handle_browser_tabs(raw, history),
         lambda: _handle_global_media(raw),
         lambda: _handle_media(raw),
         lambda: _handle_calc(raw),
@@ -1080,8 +1508,22 @@ async def try_handle_fast(
         if res is not None:
             return res
 
+    # 2.5 Deterministic AST command planner for complex multi-part workflows:
+    # mixed 4-window corner layouts, multi-tab opens, minimize-then-open, calc+typing, navigate.
+    from . import ast_planner
+
+    plan = ast_planner.parse_ast(raw)
+    if ast_planner.should_use_ast(plan):
+        assert plan is not None
+        return await ast_planner.execute_ast(
+            plan,
+            live=live,
+            history=history,
+            on_glide=_spawn_window_glide,
+        )
+
     # 3. Chained spoken commands (no LLM!)
-    chained = await _handle_chain(raw)
+    chained = await _handle_chain(raw, history)
     if chained is not None:
         if history is not None:
             clauses = split(raw)
@@ -1110,9 +1552,70 @@ async def try_handle_fast(
         ):
             out = await asyncio.to_thread(app_launch.open_app, target)
             if out.get("status") == "opened":
+                hwnd = int(out.get("hwnd") or 0)
+                _spawn_window_glide(hwnd)
                 if history is not None:
-                    history.record("app", target=str(out.get("app") or target), hwnd=int(out.get("hwnd") or 0), command=raw)
+                    history.record("app", target=str(out.get("app") or target), hwnd=hwnd, command=raw)
                 return f"Opening {out.get('app', target)}."
+
+    # 4.5 Tier 3 Phase 2: Offline semantic paraphrase router (<5 ms, zero API key)
+    if _allow_semantic:
+        from . import local_router
+
+        sem = local_router.route_semantic(strip_wake(raw))
+        if sem is not None:
+            canon_cmd, _score = sem
+            if canon_cmd.lower() != strip_wake(raw).strip().lower():
+                mapped = await try_handle_fast(
+                    canon_cmd,
+                    live=live,
+                    provider=None,
+                    recent_names=recent_names,
+                    memory_store=memory_store,
+                    reminder_store=reminder_store,
+                    history=history,
+                    shortcut_store=shortcut_store,
+                    routine_store=None,
+                    on_highlight=on_highlight,
+                    on_confirm=on_confirm,
+                    allow_screen_click=False,
+                    _allow_semantic=False,
+                )
+                if mapped is not None:
+                    return mapped
+
+    # 4.7 Tier 3 Phase 1: Zero-LLM click / type-by-text (UIA -> WinRT OCR -> smooth cursor glide)
+    from . import local_brain
+
+    clean_local = strip_wake(raw).strip()
+    type_req = local_brain.parse_type_request(clean_local)
+    if type_req is not None:
+        val, fld = type_req
+        out = await asyncio.to_thread(
+            local_brain.local_type_into,
+            val,
+            fld,
+            live=live,
+            on_highlight=on_highlight,
+        )
+        if out.get("ok"):
+            return f"Typed into {out.get('label', fld)}."
+        if out.get("blocked"):
+            return str(out.get("error") or "Refused to type into that field.")
+
+    click_target = local_brain.parse_click_request(clean_local)
+    if click_target is not None:
+        out = await asyncio.to_thread(
+            local_brain.local_click,
+            click_target,
+            live=live,
+            on_highlight=on_highlight,
+            on_confirm=on_confirm,
+        )
+        if out.get("ok"):
+            return f"Clicked {out.get('label', click_target)} ({out.get('via', 'local').upper()})."
+        if out.get("blocked"):
+            return f"Cancelled clicking {out.get('label', click_target)} (needs confirmation)."
 
     # 5. Two-stage vision screen click ("click the first video", "open the second one")
     if allow_screen_click and provider is not None:

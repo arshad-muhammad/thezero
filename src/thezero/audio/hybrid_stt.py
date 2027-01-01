@@ -148,7 +148,7 @@ class STTResult:
 
 def discover_local_stt(cfg: Config) -> STT | None:
     """Return the best ready local STT backend (installed ONNX first, else built-in Windows Speech)."""
-    for model_spec in ("parakeet:v3", "canary:180m-flash", "whisper:small", "whisper:turbo"):
+    for model_spec in local_speech.MODELS:
         try:
             if local_speech.problem(model_spec) is None and local_speech.installed(model_spec):
                 return make_stt(model_spec, cfg)

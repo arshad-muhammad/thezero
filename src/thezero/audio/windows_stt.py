@@ -3,8 +3,8 @@
 Uses the OS-bundled .NET `System.Speech.Recognition.SpeechRecognitionEngine` via
 a persistent background PowerShell worker so voice commands work immediately on
 a fresh Windows 10/11 install with zero downloads, zero pip extras, and zero API
-keys. When a higher-accuracy ONNX model (`parakeet:v3`, `canary:180m-flash`,
-`whisper:small`) is installed, `discover_local_stt()` prefers that automatically.
+keys. When a higher-accuracy ONNX model (`tinyasr:en-es-it-pt`, `tinyasr:en-ru-uk`,
+`tinyasr:fr-de`) is installed, `discover_local_stt()` prefers that automatically.
 """
 
 from __future__ import annotations

@@ -31,45 +31,45 @@ import Testing
     @Test func installReportsProgressAndHandsBackTheReadyModel() async throws {
         let m = try models("""
         case "$2" in
-          status) echo "parakeet:v3 missing"; echo "whisper:small ready";;
+          status) echo "tinyasr:en-es-it-pt missing"; echo "tinyasr:en-ru-uk ready";;
           install) echo "progress 0.5"; sleep 0.2; echo "progress 1"; echo ready;;
         esac
         """)
         m.refresh()
-        await wait(m) { m.state("whisper:small") == .ready }
-        #expect(m.state("parakeet:v3") == .missing)
+        await wait(m) { m.state("tinyasr:en-ru-uk") == .ready }
+        #expect(m.state("tinyasr:en-es-it-pt") == .missing)
         var picked: String?
         // The status run may still be finishing: one tool at a time, so retry until it is accepted.
         for _ in 0..<250 where m.working == nil && picked == nil {
-            m.install("parakeet:v3") { picked = "parakeet:v3" }
+            m.install("tinyasr:en-es-it-pt") { picked = "tinyasr:en-es-it-pt" }
             if m.working == nil { try? await Task.sleep(nanoseconds: 20_000_000) }
         }
-        #expect(m.working == "parakeet:v3" || picked == "parakeet:v3")
+        #expect(m.working == "tinyasr:en-es-it-pt" || picked == "tinyasr:en-es-it-pt")
         await wait(m) { picked != nil }
-        #expect(picked == "parakeet:v3")
-        #expect(m.state("parakeet:v3") == .ready)
+        #expect(picked == "tinyasr:en-es-it-pt")
+        #expect(m.state("tinyasr:en-es-it-pt") == .ready)
         #expect(m.working == nil)
     }
 
     @Test func aRejectedHashIsShownAndNothingIsSelected() async throws {
-        let m = try models(#"echo "progress 0.9"; echo "error The downloaded file vocab.txt is not the expected one. Try again."; exit 1"#)
+        let m = try models(#"echo "progress 0.9"; echo "error The downloaded file tokens.json is not the expected one. Try again."; exit 1"#)
         var picked = false
-        m.install("whisper:small") { picked = true }
+        m.install("tinyasr:en-ru-uk") { picked = true }
         await wait(m) { m.working == nil }
         #expect(!picked)
-        #expect(m.state("whisper:small") == .failed("The downloaded file vocab.txt is not the expected one. Try again."))
+        #expect(m.state("tinyasr:en-ru-uk") == .failed("The downloaded file tokens.json is not the expected one. Try again."))
     }
 
     @Test func cancelStopsTheToolAndTheModelIsMissing() async throws {
         let m = try models(#"echo "progress 0.1"; exec sleep 30"#)
         var picked = false
-        m.install("whisper:turbo") { picked = true }
-        await wait(m) { m.state("whisper:turbo") == .downloading(0.1) }
+        m.install("tinyasr:fr-de") { picked = true }
+        await wait(m) { m.state("tinyasr:fr-de") == .downloading(0.1) }
         m.cancel()
         #expect(m.working == nil)
-        #expect(m.state("whisper:turbo") == .missing)
+        #expect(m.state("tinyasr:fr-de") == .missing)
         try? await Task.sleep(nanoseconds: 200_000_000)
         #expect(!picked)
-        #expect(m.state("whisper:turbo") == .missing)
+        #expect(m.state("tinyasr:fr-de") == .missing)
     }
 }

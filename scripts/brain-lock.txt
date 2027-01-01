@@ -375,9 +375,9 @@ numpy==2.5.5 \
     --hash=sha256:f82a7567c590ff266f8c18fd527a0662edde074de11be256541a656e274f2b05 \
     --hash=sha256:fd47c92e0d1e53f9498b1a30305072434fbae6b5a305cbcab514f959e9ce0fab \
     --hash=sha256:ff5c1ab54a637c0adcdbb69ad10e5c4f1c4dedba69c0d1de383249b70c36908f
-onnx-asr==0.13.0 \
-    --hash=sha256:086b6b8caf6986e23d80a992dec4066e4427df315345a0bb0f342002861141cd \
-    --hash=sha256:e095c2c4c45ed6f910e50a2d98ee40f2d99a1e7bdeb4a2355e83c14a19083fd1
+onnx-asr==0.14.0 \
+    --hash=sha256:0441036e95fba0daaee9b2e647ef80f002c2da5da1fdd57f5de10bad2ac64100 \
+    --hash=sha256:92739a7e2d48e27443bfe8d6eb2d308e0beea842ee32baf342fa22c11921b5d0
 onnxruntime==1.23.2 \
     --hash=sha256:0be6a37a45e6719db5120e9986fcd30ea205ac8103fd1fb74b6c33348327a0cc \
     --hash=sha256:0f9b4ae77f8e3c9bee50c27bc1beede83f786fe1d52e99ac85aa8d65a01e9b77 \

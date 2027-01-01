@@ -79,7 +79,7 @@ def test_transcript_stabilizer_and_vad_adaptive_pause():
 
 def test_hybrid_stt_local_privacy_failover_and_recovery():
     cloud = _StubSTT("gemini:gemini-3.1-flash-lite", lambda _p, _r, _c: _ok("open youtube"))
-    local = _StubSTT("parakeet:v3", lambda _p, _r, _c: _ok("hey thezero"))
+    local = _StubSTT("tinyasr:en-es-it-pt", lambda _p, _r, _c: _ok("hey thezero"))
 
     async def _ok(txt: str) -> str:
         return txt
@@ -190,7 +190,7 @@ def test_continuous_controller_end_to_end_wake_active_barge_in_and_sleep():
     async def cloud_fn(_pcm, _rate, _calls):
         return next(cloud_responses, "")
 
-    local_stt = _StubSTT("parakeet:v3", local_fn)
+    local_stt = _StubSTT("tinyasr:en-es-it-pt", local_fn)
     cloud_stt = _StubSTT("gemini:gemini-3.1-flash-lite", cloud_fn)
     hybrid = HybridSTT(primary=cloud_stt, fallback=local_stt, allow_cloud_in_active=True)
 

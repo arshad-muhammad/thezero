@@ -182,7 +182,7 @@ import Testing
                                         host: "127.0.0.1", port: 1, providerSpec: "fake:demo",
                                         extraArguments: BrainLaunch.Voice(local: true, model: LocalSpeechModel.all[0].id).serveArguments,
                                         exists: { $0 == "/x/py" })
-        #expect(Array(c.arguments.suffix(4)) == ["--provider", "fake:demo", "--stt", "parakeet:v3"])
+        #expect(Array(c.arguments.suffix(4)) == ["--provider", "fake:demo", "--stt", "tinyasr:en-es-it-pt"])
     }
 
     @Test func fallsBackToUvThenExplains() throws {

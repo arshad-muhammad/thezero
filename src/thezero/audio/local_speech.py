@@ -1,7 +1,8 @@
-"""Speech-to-text on this computer: a small catalog of open models, run by
-ONNX Runtime on the CPU through onnx-asr.
+"""Speech-to-text on this computer: Telegram's TinyASR models (INT4 ONNX
+exports from istupakov/tinyasr-onnx), run by ONNX Runtime on the CPU through
+onnx-asr.
 
-Specs: `parakeet:v3`, `canary:180m-flash`, `whisper:small`, `whisper:turbo`.
+Specs: `tinyasr:en-es-it-pt`, `tinyasr:en-ru-uk`, `tinyasr:fr-de`.
 A model is fetched once with `thezero speech-model install <spec>`, pinned to
 one revision and checked against the hashes below. After that nothing leaves
 the machine to transcribe.
@@ -30,7 +31,7 @@ from typing import Callable, Iterable
 import httpx
 
 RATE = 16_000
-THREADS = 4  # more is slower for Parakeet on the machines measured
+THREADS = 4  # more can be slower on CPU for small transducer models
 CHUNK = 1 << 20
 
 
@@ -62,105 +63,113 @@ class LocalModel:
 
 
 MODELS = {
-    "parakeet:v3": LocalModel(
-        "parakeet-tdt-0.6b-v3-int8",
-        "istupakov/parakeet-tdt-0.6b-v3-onnx",
-        "12905fe4f1766394867ef901b8ef4673a1f4fe2b",
+    "tinyasr:en-es-it-pt": LocalModel(
+        "tinyasr-en-es-it-pt-int4",
+        "istupakov/tinyasr-onnx",
+        "0581053930cfdbe9fa4b5ba105046b0f258f5e70",
         {
-            "config.json": ("config.json", 221, "eaab520009b972fb278a2ecdadb80661031aac7d14cda8b23b6a89eefe1ddd1c"),
-            "vocab.txt": ("vocab.txt", 93939, "d58544679ea4bc6ac563d1f545eb7d474bd6cfa467f0a6e2c1dc1c7d37e3c35d"),
-            "decoder_joint-model.int8.onnx": (
-                "decoder_joint-model.int8.onnx",
-                30045854,
-                "f47653b884df8e3ff8fb8153140398c2e3cbc76ef90d1265e2051041e6822c2c",
+            "config.json": (
+                "en-es-it-pt/config.json",
+                421,
+                "b6f0df0a575a2064a5621bf98f2fc5ea5ce77800d4cc2f16d3e1a3ae709c14f6",
             ),
-            "encoder-model.int8.onnx": (
-                "encoder-model.int8.onnx",
-                636386400,
-                "e8d4ad9e39f32d3fa75d7b688bd125fb9e4e471f84ef633254d8407982c80642",
+            "tokens.json": (
+                "en-es-it-pt/tokens.json",
+                44997,
+                "cc4e4f55f92782678576ee99898a2fe25e55600481f00598aa5e147254223d37",
+            ),
+            "decoder.int4.onnx": (
+                "en-es-it-pt/decoder.int4.onnx",
+                2400814,
+                "f774b87357e47877a2e50aa7138149f5cdd176782087a0927b10535b4cbf5868",
+            ),
+            "joiner.int4.onnx": (
+                "en-es-it-pt/joiner.int4.onnx",
+                2152402,
+                "fe8ee2bb7cc35ed28dadae3dfa564c506fde9a0e5013fdd9d776a8b74150e77d",
+            ),
+            "encoder.int4.onnx": (
+                "en-es-it-pt/encoder.int4.onnx",
+                42429261,
+                "306a99fd341adf0e5283cb39a1f0707f080669905a4ce8b33002990ceb5e3888",
             ),
         },
-        "nemo-conformer-tdt",
-        "int8",
+        "tinyasr",
+        "int4",
+        ("en", "es", "it", "pt"),
     ),
-    # The int8 encoder invents text on CPUs without VNNI (Intel Macs), so this
-    # pairs the full-precision encoder with the int8 decoder.
-    "canary:180m-flash": LocalModel(
-        "canary-180m-flash-mix",
-        "istupakov/canary-180m-flash-onnx",
-        "a5a8427ca53ed2a2f3e7ef61b7bb5fe9c77b50cb",
+    "tinyasr:en-ru-uk": LocalModel(
+        "tinyasr-en-ru-uk-int4",
+        "istupakov/tinyasr-onnx",
+        "0581053930cfdbe9fa4b5ba105046b0f258f5e70",
         {
-            "config.json": ("config.json", 193, "9aaa81c1b2c812b338e9ad4fbe008ce5e8f0dea54adcf7730b5409af0e494734"),
-            "vocab.txt": ("vocab.txt", 53555, "2dae6fc7815f9640645e0c765522b278ee0cef49b482d91f6913e334628d3e77"),
-            "decoder-model.mix.onnx": (
-                "decoder-model.int8.onnx",
-                85230868,
-                "ee46ef52e0c998483814808e6fac5e7bb004e1356aadd478b237fb15798fc5bd",
+            "config.json": (
+                "en-ru-uk/config.json",
+                438,
+                "b0867daa581ff96ac12a2130d8e2fdeafc68be89049ddc286ecb5450f0289fae",
             ),
-            "encoder-model.mix.onnx": (
-                "encoder-model.onnx",
-                497185209,
-                "26bb3b5d51019dc52ab2896204e39544b1df38612c36a9f653db44380fa37bff",
+            "tokens.json": (
+                "en-ru-uk/tokens.json",
+                38868,
+                "008f37348ae8075df2ba0ad6a0772d5a924dfe54da2c23948d9e34cc4032093d",
+            ),
+            "decoder.int4.onnx": (
+                "en-ru-uk/decoder.int4.onnx",
+                4278911,
+                "daca3c56f4c2d6807368d39b694fe90f44b900836d1a097e91ceb5db7c8f0506",
+            ),
+            "joiner.int4.onnx": (
+                "en-ru-uk/joiner.int4.onnx",
+                1622473,
+                "8553e6e724ae635bb8ef9360fbea320c79b69f75fbadb8f9830cf3edb9155ca8",
+            ),
+            "encoder.int4.onnx": (
+                "en-ru-uk/encoder.int4.onnx",
+                42429261,
+                "f10b86af39b38070e6c96c3a6892816d9e311d93785cd519970904d4c38f01f7",
             ),
         },
-        "nemo-conformer-aed",
-        "mix",
-        ("en", "de", "es", "fr"),
+        "tinyasr",
+        "int4",
+        ("en", "ru", "uk"),
     ),
-    "whisper:small": LocalModel(
-        "whisper-small-quantized",
-        "onnx-community/whisper-small",
-        "36050c46d777d46dc4b5f43f6d90574fc38f8732",
+    "tinyasr:fr-de": LocalModel(
+        "tinyasr-fr-de-int4",
+        "istupakov/tinyasr-onnx",
+        "0581053930cfdbe9fa4b5ba105046b0f258f5e70",
         {
-            "config.json": ("config.json", 2227, "457854d452f17661e197d74aee12b8e74fb75ba30ebfaa7426d0d61ea1e08a18"),
-            "vocab.json": ("vocab.json", 1036584, "50d6a919f0a0601d56a04eb583c780d18553aa388254ba3158eb6a00f13e2c1a"),
-            "added_tokens.json": (
-                "added_tokens.json",
-                34604,
-                "9715fd2243b6f06a5858b5e32950d2853f73dd5bc201aafcf76f5082a2d8acd1",
+            "config.json": (
+                "fr-de/config.json",
+                398,
+                "52c2156ea193dd62c33e4e9204565fb46fe43444cc99a882ee9b156c2820dbbd",
             ),
-            "encoder_model_quantized.onnx": (
-                "onnx/encoder_model_quantized.onnx",
-                92326160,
-                "a43a83f3c5361cd591cfa7c36f14b43cf7cb22f47a415cc14a8d557be800fa92",
+            "tokens.json": (
+                "fr-de/tokens.json",
+                22688,
+                "9a5f5da9d45c8379c7256940be33547310a60463857e37a880441e780b7a6669",
             ),
-            "decoder_model_merged_quantized.onnx": (
-                "onnx/decoder_model_merged_quantized.onnx",
-                156750845,
-                "ec07c3cbb64172c39791e26ee870a65ac22b458c36722bfe2776b3dbf741e0c9",
+            "decoder.int4.onnx": (
+                "fr-de/decoder.int4.onnx",
+                3754624,
+                "4314a10251836a69df759c1fc965037adcf38b9abd6656bc2f873e674af8d19d",
+            ),
+            "joiner.int4.onnx": (
+                "fr-de/joiner.int4.onnx",
+                1088969,
+                "2f3085f456aaa720a5dee637f4da9e0de6e74d30975a87304d7e483dc96f52f8",
+            ),
+            "encoder.int4.onnx": (
+                "fr-de/encoder.int4.onnx",
+                42429261,
+                "f8afcb25e6be72dbd0776288e3127f7e75ce00ef15e6dc5414c16657de0aa39d",
             ),
         },
-        "whisper",
-        "quantized",
-    ),
-    "whisper:turbo": LocalModel(
-        "whisper-large-v3-turbo-quantized",
-        "onnx-community/whisper-large-v3-turbo",
-        "360ebcde2559d60bb474678be3c1de9ef347d01a",
-        {
-            "config.json": ("config.json", 1332, "35cd83669f75bc2867f3b3a4461850392d5e308cd6ea951c3700539883c28df1"),
-            "vocab.json": ("vocab.json", 1036558, "e2aa043ef015641d363d8288e7c241c85e36a5c761fb303598e0710233344387"),
-            "added_tokens.json": (
-                "added_tokens.json",
-                34648,
-                "3c51f66c4c21f9e126970078f11ae77a78c74aee8df606ee9daba86e467108e0",
-            ),
-            "encoder_model_quantized.onnx": (
-                "onnx/encoder_model_quantized.onnx",
-                644822195,
-                "d2f853dc3254fdc0079f55dd4433ea716ac98ec5574d3b475f288f2a77cebba9",
-            ),
-            "decoder_model_merged_quantized.onnx": (
-                "onnx/decoder_model_merged_quantized.onnx",
-                439936716,
-                "61481bd3be3a445d5a4b9070e8f8b2c6cc4fbbbbdc9f0e7ed048a132b8b84e0d",
-            ),
-        },
-        "whisper",
-        "quantized",
+        "tinyasr",
+        "int4",
+        ("fr", "de"),
     ),
 }
-DEFAULT = "parakeet:v3"
+DEFAULT = "tinyasr:en-es-it-pt"
 
 
 def is_local(spec: str) -> bool:

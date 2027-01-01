@@ -17,7 +17,7 @@ from thezero.audio.stt import make_stt
 from thezero.cli import main
 from thezero.config import Config
 
-SPEC = "whisper:small"
+SPEC = "tinyasr:en-es-it-pt"
 
 
 @pytest.fixture
@@ -194,8 +194,8 @@ def test_the_extra_stays_out_of_the_default_install():
 def test_local_speech_needs_no_key():
     from thezero.cli import serve_notes
 
-    cfg = Config(provider="fake:demo", decider="local", stt="parakeet:v3")
-    assert serve_notes(cfg) == [] and cfg.stt == "parakeet:v3"
+    cfg = Config(provider="fake:demo", decider="local", stt="tinyasr:en-es-it-pt")
+    assert serve_notes(cfg) == [] and cfg.stt == "tinyasr:en-es-it-pt"
 
 
 def test_the_catalog_is_pinned_and_each_spec_makes_a_recognizer():

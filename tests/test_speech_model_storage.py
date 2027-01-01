@@ -8,7 +8,7 @@ import pytest
 from thezero.audio import local_speech
 from thezero.cli import main
 
-SPEC = "whisper:small"
+SPEC = "tinyasr:en-es-it-pt"
 
 
 @pytest.fixture

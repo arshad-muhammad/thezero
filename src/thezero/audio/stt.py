@@ -8,8 +8,8 @@
   openai-compatible:<model> a local or self-hosted server; the key is optional
   deepseek:asr            DeepSeek /v1/tools/asr (one model, up to 120 s per request;
                           only when DeepSeek is the model, see cli.serve_notes)
-  parakeet:v3, canary:180m-flash, whisper:small, whisper:turbo
-                          a speech model on this computer, no key (audio/local_speech.py)
+  tinyasr:en-es-it-pt, tinyasr:en-ru-uk, tinyasr:fr-de
+                          a TinyASR speech model on this computer, no key (audio/local_speech.py)
   fake:<text>             returns fixed text (tests)
 
 `stt_language` (config, `--stt-language`) is an ISO 639-1 code such as "es"

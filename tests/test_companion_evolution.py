@@ -298,7 +298,7 @@ def test_continuous_controller_streaming_wake_word_spotting():
     local_texts = iter(["hey thezero", "hey thezero scroll down"])
 
     class LocalStub:
-        name = "parakeet:v3"
+        name = "tinyasr:en-es-it-pt"
 
         async def transcribe(self, pcm: bytes, rate: int) -> str:
             return next(local_texts, "hey thezero scroll down")

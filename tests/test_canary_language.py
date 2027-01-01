@@ -10,7 +10,7 @@ from thezero.audio import local_speech
 from thezero.audio.stt import make_stt
 from thezero.config import Config
 
-CANARY = "canary:180m-flash"
+TINYASR = "tinyasr:en-es-it-pt"
 PCM = bytes(6400)
 
 
@@ -37,23 +37,25 @@ def recognize(spec, code):
 
 
 @pytest.mark.parametrize(
-    "code,expected", [("fr-FR", "fr"), ("ES", "es"), ("de_DE", "de"), ("auto", "en"), ("ja", "en")]
+    "code,expected", [("it-IT", "it"), ("ES", "es"), ("pt_BR", "pt"), ("auto", "en"), ("ja", "en")]
 )
-def test_canary_uses_supported_language_or_system_default(runtime, code, expected):
-    assert recognize(CANARY, code) == "test"
+def test_tinyasr_uses_supported_language_or_system_default(runtime, code, expected):
+    assert recognize(TINYASR, code) == "test"
     assert runtime.load_model.return_value.recognize.call_args.kwargs["language"] == expected
 
 
 def test_preloaded_model_does_not_keep_another_requests_language(runtime):
-    local_speech._run(CANARY, None)
-    for code in ("fr", "es", "", "fr"):
-        recognize(CANARY, code)
+    local_speech._run(TINYASR, None)
+    for code in ("es", "it", "", "pt"):
+        recognize(TINYASR, code)
     assert runtime.load_model.call_count == 1
     calls = runtime.load_model.return_value.recognize.call_args_list
-    assert [call.kwargs["language"] for call in calls] == ["fr", "es", "en", "fr"]
+    assert [call.kwargs["language"] for call in calls] == ["es", "it", "en", "pt"]
 
 
-@pytest.mark.parametrize("spec", ["parakeet:v3", "whisper:small", "whisper:turbo"])
-def test_auto_detecting_models_keep_their_own_language_detection(runtime, spec):
-    recognize(spec, "fr")
-    assert "language" not in runtime.load_model.return_value.recognize.call_args.kwargs
+@pytest.mark.parametrize(
+    "spec,expected", [("tinyasr:en-es-it-pt", "en"), ("tinyasr:en-ru-uk", "en"), ("tinyasr:fr-de", "fr")]
+)
+def test_every_tinyasr_pack_passes_a_supported_language(runtime, spec, expected):
+    recognize(spec, "ja")
+    assert runtime.load_model.return_value.recognize.call_args.kwargs["language"] == expected
